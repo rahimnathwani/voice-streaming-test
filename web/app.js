@@ -313,7 +313,7 @@ function onMetrics(m) {
   const t = turns.get(m.turn);
   const mm = m.metrics || {};
   if (t?.asstEl) {
-    if (m.outcome === "interrupted" && m.heard_text != null) {
+    if (m.heard_text != null) {
       const heard = m.heard_text.replace(/…$/, "");
       const full = t.text;
       t.textEl.innerHTML = "";

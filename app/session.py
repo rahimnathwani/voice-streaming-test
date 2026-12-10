@@ -96,6 +96,7 @@ class Response:
     underruns: list = field(default_factory=list)
     drain_timer: asyncio.Task | None = None
     drained_early: int | None = None  # playback_drained arrived before generation_done was set
+    tts_failed: bool = False  # synthesis stopped partway: only the audio already sent is spoken
 
 
 class Session:
@@ -474,7 +475,7 @@ class Session:
                 await self._reply_if_waiting(ut, t_close, t_final)
                 return
             if self.messages and self.messages[-1]["role"] == "user":
-                self.messages[-1]["content"] += " " + text
+                self.messages[-1]["content"] = join_transcripts(self.messages[-1]["content"], text)
                 merged = True
             else:
                 self.messages.append({"role": "user", "content": text})
@@ -487,6 +488,8 @@ class Session:
         except Exception as e:  # noqa: BLE001
             self.log.error("finish_turn_error", e, turn=ut.n)
             await self.send({"type": "error", "message": f"STT failed: {e!r}"})
+            if self.cleanup is not None:  # as above: the interrupted reply lands in history first
+                await asyncio.gather(self.cleanup, return_exceptions=True)
             await self._reply_if_waiting(ut, t_close, time.perf_counter())
 
     async def _reply_if_waiting(self, ut: UserTurn, t_close: float, t_final: float):
@@ -507,6 +510,8 @@ class Session:
             await self.send({"type": "error", "message": "Text-to-speech engine not ready yet."})
             return
         await self._cancel_response("superseded")
+        if not self.messages or self.messages[-1]["role"] != "user":
+            return  # the superseded reply was heard and is now the last message: nothing to answer
         r = Response(n=ut.n, user_text=self.messages[-1]["content"])
         r.marks.update({"last_voiced": ut.last_voiced_perf, "turn_close": t_close, "stt_final": t_final})
         self.response = r
@@ -613,14 +618,14 @@ class Session:
         llm_task = asyncio.create_task(llm_side())
         audio_task = asyncio.create_task(audio_side())
         try:
-            await asyncio.gather(llm_task, audio_task)
-            r.generation_done = True
+            # the audio side ends after the LLM side has ended the TTS stream, or as soon as TTS fails
+            await audio_task
             if tts_stream.error is not None:
+                r.tts_failed = True
+                llm_task.cancel()  # nothing more can be spoken
                 await self.send({"type": "error", "message": f"Text-to-speech failed mid-reply: {tts_stream.error!r}"})
-                # the browser plays what was sent; assume all of it is heard
-                heard = heard_text(r.segments, r.seg_start, r.samples_sent, None)
-                await self._finalize_response(r, heard + "…" if heard else "", "tts_error")
-                return
+            await asyncio.gather(llm_task, return_exceptions=True)
+            r.generation_done = True
             self.log.log(
                 "response_generated",
                 turn=r.n,
@@ -631,7 +636,7 @@ class Session:
             if r.samples_sent == 0:
                 await self._finalize_response(r, "", "no_audio")  # nothing was spoken: keep it out of history
             elif r.drained_early is not None:
-                await self._finalize_response(r, r.text.strip(), "completed", r.drained_early)
+                await self._finish_played(r, "completed", r.drained_early)
             else:
                 # playback may still be running in the browser; finalize on 'playback_drained'
                 remaining = r.samples_sent / OUT_SR - (
@@ -650,7 +655,15 @@ class Session:
         if not r.finalized:
             self.log.log("drain_watchdog_fired", turn=r.n)
             # the audio was sent and its playing time has passed; only the browser's ack went missing
-            await self._finalize_response(r, r.text.strip(), "drain_timeout")
+            await self._finish_played(r, "drain_timeout")
+
+    async def _finish_played(self, r: Response, outcome: str, played: int | None = None):
+        """Finalize a reply whose audio played to the end."""
+        if r.tts_failed:
+            heard = heard_text(r.segments, r.seg_start, r.samples_sent, None)
+            await self._finalize_response(r, heard + "…" if heard else "", "tts_error", played)
+        else:
+            await self._finalize_response(r, r.text.strip(), outcome, played)
 
     async def _finalize_response(
         self, r: Response, assistant_text: str, outcome: str, played_samples: int | None = None
@@ -690,7 +703,8 @@ class Session:
                 "outcome": outcome,
                 "metrics": metrics,
                 "config": cfg_label,
-                "heard_text": assistant_text if outcome == "interrupted" else None,
+                # whenever history differs from what was generated, so the page can mark the unheard part
+                "heard_text": assistant_text if assistant_text != r.text.strip() else None,
             }
         )
         if self.response is r:
@@ -714,7 +728,7 @@ class Session:
             # e.g. Stop while the reply plays: the browser's audio is torn down and won't report
             # how much it played, so estimate it from when playback started
             played = min(r.samples_sent, int((time.perf_counter() - r.marks["playback_started"]) * OUT_SR))
-            if r.generation_done and played >= r.samples_sent - int(FULLY_HEARD_TAIL_S * OUT_SR):
+            if not r.tts_failed and r.generation_done and played >= r.samples_sent - int(FULLY_HEARD_TAIL_S * OUT_SR):
                 heard = r.text.strip()
             else:
                 heard = heard_text(r.segments, r.seg_start, r.samples_sent, played)
@@ -742,7 +756,10 @@ class Session:
             await asyncio.gather(r.task, return_exceptions=True)
         # speaking over the last ~0.3 s (usually trailing silence) of a finished reply isn't an interruption
         fully_heard = (
-            generation_done and played is not None and played >= r.samples_sent - int(FULLY_HEARD_TAIL_S * OUT_SR)
+            not r.tts_failed
+            and generation_done
+            and played is not None
+            and played >= r.samples_sent - int(FULLY_HEARD_TAIL_S * OUT_SR)
         )
         heard = r.text.strip() if fully_heard else heard_text(r.segments, r.seg_start, r.samples_sent, played)
         self.log.log(
@@ -785,7 +802,7 @@ class Session:
         elif ev == "playback_drained":
             played = int(msg.get("played_samples") or 0)
             if r.generation_done:
-                await self._finalize_response(r, r.text.strip(), "completed", played)
+                await self._finish_played(r, "completed", played)
             else:
                 r.drained_early = played
 
@@ -815,3 +832,23 @@ def heard_text(
             frac = (played - start) / max(1, end - start)
             words += seg_words[: max(1, round(frac * len(seg_words)))]
     return " ".join(words)
+
+
+def _norm(word: str) -> str:
+    return "".join(c for c in word.lower() if c.isalnum())
+
+
+def join_transcripts(prev: str, new: str, max_overlap: int = 3) -> str:
+    """Append a resumed turn's transcript to the previous one, dropping the words they share.
+
+    A resumed turn's pre-roll reaches back over the pause into audio the previous turn already
+    transcribed, so its first word or two may repeat the previous turn's last ("tell me what" +
+    "what the weather"). Pre-roll can't simply be cut short: a word split by the pause would then
+    be lost from both turns. Compared ignoring case and punctuation.
+    """
+    a, b = prev.split(), new.split()
+    for k in range(min(max_overlap, len(a), len(b)), 0, -1):
+        if [_norm(w) for w in a[-k:]] == [_norm(w) for w in b[:k]]:
+            b = b[k:]
+            break
+    return " ".join([*a, *b])

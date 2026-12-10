@@ -225,6 +225,7 @@ class DeepgramTTS:
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
             self.ws = await deepgram.open_socket(self.url(), self.key, self.log, "tts_connect")
+            self.clearing = False  # a Clear sent on the old socket will never be answered on this one
             self.reader = asyncio.create_task(self._read(self.ws))
 
     async def _read(self, ws):
@@ -264,7 +265,9 @@ class DeepgramTTS:
                 close_reason=getattr(ws, "close_reason", None),
             )
             s = self.stream
-            if s is not None and not s.cancelled and not s.done_sent:
+            # only if this is still the live socket: an old one finishing its close must not
+            # fail a reply already streaming on its replacement
+            if ws is self.ws and s is not None and not s.cancelled and not s.done_sent:
                 # mid-reply: the rest of it will never arrive
                 s.fail(closed_by or ConnectionError(f"Deepgram TTS socket closed ({getattr(ws, 'close_code', None)})"))
 

@@ -84,7 +84,7 @@ These are the same for every STT engine, so comparisons are fair. All run on CPU
 
 - **Silero VAD v5:** 32 ms frames. Opens a turn after 128 ms of speech, with 320 ms of pre-roll sent to STT.
 - **Smart Turn v3.2 (pipecat-ai):** on every pause of 224 ms or more, it estimates P(turn complete) in about 26 ms. The turn ends at ≥ 0.5; otherwise it ends after 1.6 s of silence.
-- **Turn resumed:** if you keep talking before any reply audio has played, the pending reply is cancelled and your words are merged into the same user message. If the follow-up turn turns out to be noise, the pending message is answered after all.
+- **Turn resumed:** if you keep talking before any reply audio has played, the pending reply is cancelled and your words are merged into the same user message (words the pre-roll repeated at the join are dropped). If the follow-up turn turns out to be noise, the pending message is answered after all.
 - **Barge-in:** from the moment a reply is pending until it has finished playing, opening a new turn takes the stricter VAD threshold (0.7) for 288 ms, so echo of the reply doesn't count as speech. Once reply audio has played, history keeps only the words actually heard, ending with `…`; before that, the turn counts as resumed (above).
 
 All thresholds can be edited under **Turn-taking** in the page.

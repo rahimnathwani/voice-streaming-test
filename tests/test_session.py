@@ -242,10 +242,47 @@ def test_tts_failure_mid_reply_is_reported_and_only_spoken_text_kept():
         s = make_session()
         s.tts = FailingTTS()
         await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
-        await wait_for(lambda: s.response is None)
+        r = s.response
+        await wait_for(lambda: r.generation_done)
+        await s.on_client_event({"event": "playback_drained", "turn": 1, "played_samples": SEG_SAMPLES})
         assert s.messages[-1] == {"role": "assistant", "content": "First part here.…"}
         assert any(m["type"] == "error" and "Text-to-speech failed" in m["message"] for m in s.ws.sent)
         assert any(m["type"] == "turn_metrics" and m["outcome"] == "tts_error" for m in s.ws.sent)
         await s.close()
 
     run(go())
+
+
+def test_tts_failure_keeps_the_reply_interruptible_until_its_audio_drains():
+    async def go():
+        s = make_session()
+        s.tts = FailingTTS()
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        r = s.response
+        await wait_for(lambda: r.generation_done)
+        assert s._assistant_active()  # the first segment is still playing in the browser
+        await s.on_client_event({"event": "playback_drained", "turn": 1, "played_samples": SEG_SAMPLES})
+        assert s.response is None and r.tts_failed
+        await s.close()
+
+    run(go())
+
+
+def test_a_heard_reply_is_never_followed_by_a_request_ending_in_an_assistant_message():
+    async def go():
+        s = make_session()
+        s.messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello…"}]
+        await s._start_response(user_turn(s, 2, ""), time.perf_counter(), time.perf_counter())
+        assert s.response is None and s.claude.requests == []
+        await s.close()
+
+    run(go())
+
+
+def test_join_transcripts_drops_the_words_preroll_repeated():
+    from app.session import join_transcripts
+
+    assert join_transcripts("Can you tell me what", "what the weather is?") == "Can you tell me what the weather is?"
+    assert join_transcripts("tell me What,", "what the weather") == "tell me What, the weather"  # case, punctuation
+    assert join_transcripts("tell me", "about Paris") == "tell me about Paris"
+    assert join_transcripts("a b c d", "b c d e") == "a b c d e"
