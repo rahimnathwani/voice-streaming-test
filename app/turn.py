@@ -1,0 +1,122 @@
+"""Turn-taking: Silero VAD frame probabilities + Smart Turn v3.2 end-of-turn classifier.
+
+Both run on CPU via onnxruntime, independent of the MLX thread, so TTS/STT GPU work can never
+delay speech detection, endpointing, or barge-in. The session drives this frame by frame
+(512 samples = 32 ms at 16 kHz).
+"""
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+FRAME = 512
+SR = 16000
+FRAME_MS = 1000 * FRAME / SR  # 32 ms
+
+
+class SileroOnnx:
+    """Silero VAD v5 via onnxruntime on CPU (~0.1 ms per 32 ms frame).
+
+    Runs inline on the event loop, deliberately off the MLX thread, so voice activity and
+    barge-in detection never wait behind TTS/STT GPU work. One instance per session (stateful).
+    """
+
+    REPO, FILE = "onnx-community/silero-vad", "onnx/model.onnx"
+    _session = None
+
+    def __init__(self):
+        import onnxruntime as ort
+        from huggingface_hub import hf_hub_download
+
+        if SileroOnnx._session is None:
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1
+            SileroOnnx._session = ort.InferenceSession(hf_hub_download(self.REPO, self.FILE), so, providers=["CPUExecutionProvider"])
+        self.sess = SileroOnnx._session
+        self.reset()
+
+    def reset(self):
+        self.state = np.zeros((2, 1, 128), np.float32)
+        self.ctx = np.zeros(64, np.float32)
+        self.sr = np.array(SR, dtype=np.int64)
+
+    def prob(self, frame: np.ndarray) -> float:
+        x = np.concatenate([self.ctx, frame.astype(np.float32)])[None, :]
+        out, self.state = self.sess.run(None, {"input": x, "state": self.state, "sr": self.sr})
+        self.ctx = frame[-64:].astype(np.float32)
+        return float(out.reshape(-1)[0])
+
+
+class SmartTurnOnnx:
+    """Smart Turn v3.2 (pipecat-ai) via onnxruntime on CPU, ~26 ms per call on M1 Max.
+
+    Input: the user's turn audio so far; the last 8 s are used, left-padded with silence
+    (right-padding makes incomplete sentences look finished). Output: P(turn is complete).
+    Called through a dedicated thread so it never blocks the event loop or the MLX thread.
+    """
+
+    REPO, FILE = "pipecat-ai/smart-turn-v3", "smart-turn-v3.2-cpu.onnx"
+
+    def __init__(self):
+        import onnxruntime as ort
+        from huggingface_hub import hf_hub_download
+        from transformers import WhisperFeatureExtractor
+
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 2
+        self.sess = ort.InferenceSession(hf_hub_download(self.REPO, self.FILE), so, providers=["CPUExecutionProvider"])
+        self.fe = WhisperFeatureExtractor(chunk_length=8)
+        self.predict(np.zeros(SR, np.float32))  # warm-up
+
+    def predict(self, audio: np.ndarray) -> float:
+        n = 8 * SR
+        x = audio[-n:].astype(np.float32)
+        if len(x) < n:
+            x = np.pad(x, (n - len(x), 0))
+        f = self.fe(x, sampling_rate=SR, return_tensors="np", padding="max_length", max_length=n, truncation=True, do_normalize=True).input_features.astype(np.float32)
+        out = self.sess.run(None, {"input_features": f})
+        return float(np.asarray(out[0]).reshape(-1)[0])
+
+
+@dataclass
+class TurnParams:
+    vad_threshold: float = 0.5
+    min_speech_ms: int = 128
+    pause_ms: int = 224
+    smart_turn_threshold: float = 0.5
+    max_silence_ms: int = 1600
+    barge_in_threshold: float = 0.7
+    barge_in_ms: int = 288
+    preroll_ms: int = 320
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "TurnParams":
+        p = cls()
+        for k, v in (d or {}).items():
+            if hasattr(p, k):
+                setattr(p, k, type(getattr(p, k))(v))
+        return p
+
+
+@dataclass
+class VadTracker:
+    """Tracks speech/silence runs. `strict` raises the threshold (used while the assistant talks)."""
+
+    params: TurnParams
+    speech_run_ms: float = 0.0
+    silence_run_ms: float = 0.0
+    in_speech: bool = False  # VAD-level speech (hysteresis), independent of user turns
+    last_probs: list = field(default_factory=list)
+
+    def push(self, prob: float, strict: bool) -> None:
+        thr = self.params.barge_in_threshold if strict else self.params.vad_threshold
+        if prob >= thr:
+            self.speech_run_ms += FRAME_MS
+            self.silence_run_ms = 0.0
+            self.in_speech = True
+        elif prob < thr - 0.15:
+            self.silence_run_ms += FRAME_MS
+            if self.silence_run_ms >= FRAME_MS * 2:
+                self.speech_run_ms = 0.0
+                self.in_speech = False
+        # probabilities in the hysteresis band keep the current runs

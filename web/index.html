@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Voice streaming test bench</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header>
+    <h1>Voice streaming test bench</h1>
+    <div class="status">
+      <span id="state" class="pill">disconnected</span>
+      <span id="vad" class="dot" title="voice activity"></span>
+      <div class="meter"><div id="level"></div></div>
+      <button id="btn-start" disabled>Start</button>
+      <button id="btn-stop" disabled>Stop</button>
+      <button id="btn-reset" class="ghost">Reset conversation</button>
+    </div>
+  </header>
+
+  <main>
+    <aside id="settings">
+      <section>
+        <h2>Claude</h2>
+        <label>Model
+          <select id="llm-model"><option value="">Choose a model…</option></select>
+        </label>
+        <label>Reasoning
+          <select id="llm-reasoning" disabled><option value="">Choose reasoning…</option></select>
+        </label>
+        <label class="check"><input type="checkbox" id="llm-thinking" /> Show thinking summary</label>
+        <p class="note" id="thinking-note">Measured: adds ~0.7 s to first word on Opus 5.5; ~0 on Sonnet 5.5; ~0.2 s on Haiku 5.5.</p>
+      </section>
+
+      <section>
+        <h2>Speech-to-text</h2>
+        <label>Engine <select id="stt-engine"></select></label>
+        <p class="method" id="stt-method"></p>
+        <div id="stt-options"></div>
+        <p class="model-status" id="stt-status"></p>
+      </section>
+
+      <section>
+        <h2>Text-to-speech</h2>
+        <label>Engine <select id="tts-engine"></select></label>
+        <p class="method" id="tts-method"></p>
+        <label>Voice <select id="tts-voice"></select></label>
+        <div id="tts-options"></div>
+        <p class="model-status" id="tts-status"></p>
+      </section>
+
+      <details>
+        <summary>Turn-taking</summary>
+        <ul id="turn-info" class="note"></ul>
+        <div id="turn-params" class="grid2"></div>
+      </details>
+
+      <details>
+        <summary>Microphone</summary>
+        <label class="check"><input type="checkbox" id="mic-aec" checked /> Echo cancellation</label>
+        <label class="check"><input type="checkbox" id="mic-ns" checked /> Noise suppression</label>
+        <label class="check"><input type="checkbox" id="mic-agc" checked /> Auto gain</label>
+        <p class="note">Applied on next Start. Headphones make barge-in most reliable.</p>
+      </details>
+
+      <details>
+        <summary>System prompt</summary>
+        <textarea id="system-prompt" rows="9"></textarea>
+      </details>
+
+      <p class="note" id="log-path"></p>
+    </aside>
+
+    <section id="convo-wrap">
+      <div id="convo"></div>
+      <div id="metrics-wrap">
+        <h2>Latency per turn <span class="note">(ms; voice→voice = your last word → first reply sample played)</span></h2>
+        <table id="metrics">
+          <thead><tr>
+            <th>#</th><th>config</th><th>outcome</th><th>endpoint</th><th>STT final</th><th>LLM TTFT</th>
+            <th>TTS 1st audio</th><th>voice→voice</th><th>underruns</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+  <div id="toast"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

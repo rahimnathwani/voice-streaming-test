@@ -1,0 +1,30 @@
+[project]
+name = "voice-streaming-test"
+version = "0.1.0"
+description = "Local voice demo: streaming STT, Claude, streaming TTS, with per-turn latency logging"
+authors = [
+    { name = "Rahim Nathwani", email = "rahim@encona.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.18.0",
+    "en-core-web-sm",
+    "fastapi>=0.166.0",
+    "misaki[en]>=0.9.4",
+    "mlx-audio>=0.6.10",
+    "numpy>=2.5.5",
+    "onnxruntime>=1.32.0",
+    "python-dotenv>=1.2.4",
+    "soundfile>=0.14.0",
+    "transformers>=5.27.0",
+    "uvicorn[standard]>=0.56.0",
+    "websockets>=17.4",
+]
+
+[tool.uv]
+package = false
+required-environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
+
+[tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
