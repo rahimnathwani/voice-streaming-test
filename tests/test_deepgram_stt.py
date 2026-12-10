@@ -37,6 +37,15 @@ def run(coro):
     asyncio.run(asyncio.wait_for(coro, 5))
 
 
+def result(text, start, duration, **flags):
+    """A Deepgram final result covering [start, start + duration) s of the socket's audio."""
+    alt = {"transcript": text}
+    return {"is_final": True, "start": start, "duration": duration, "channel": {"alternatives": [alt]}, **flags}
+
+
+SECOND = np.zeros(16000, np.float32)  # 1 s of audio
+
+
 def test_audio_and_finalize_go_out_in_order_and_finalize_starts_the_reply_wait():
     async def go():
         ws = FakeSocket()
@@ -46,9 +55,7 @@ def test_audio_and_finalize_go_out_in_order_and_finalize_starts_the_reply_wait()
         fin = asyncio.create_task(t.finish())
         await asyncio.sleep(0.01)
         assert isinstance(ws.sent[0], bytes) and json.loads(ws.sent[1]) == {"type": "Finalize"}
-        await eng._on_results(
-            {"is_final": True, "from_finalize": True, "channel": {"alternatives": [{"transcript": "hi"}]}}
-        )
+        await eng._on_results(result("hi", 0.0, 0.032, from_finalize=True), ws)
         assert await fin == "hi"
         await eng.close()
 
@@ -109,53 +116,52 @@ def test_a_failed_connect_fails_the_queued_turns():
     run(go())
 
 
-def test_deepgram_results_go_to_the_finishing_turn_until_its_finalize_reply():
+def test_results_go_to_the_turn_whose_audio_they_cover():
     async def go():
-        eng = DeepgramSTT({"model": "nova-3"}, "key", EventLog("dgtest"))
-        partials: list[str] = []
-
-        async def on_partial(text):
-            partials.append(text)
-
-        first = eng.start_turn(on_partial)
-        first.finishing = True  # waiting for its Finalize reply...
-        second = eng.start_turn(on_partial)  # ...while the user already talks again
-
-        def result(text, **flags):
-            return {"is_final": True, "channel": {"alternatives": [{"transcript": text}]}, **flags}
-
-        await eng._on_results(result("end of first"))
-        await eng._on_results(result("first done", from_finalize=True))
-        await eng._on_results(result("start of second"))
-        assert first.finals == ["end of first", "first done"] and first.finalized.is_set()
-        assert second.finals == ["start of second"]
-        eng.log.close()
+        ws = FakeSocket()
+        eng = engine(ws)
+        first = eng.start_turn(noop)
+        await first.feed(SECOND)  # stream 0-1 s
+        fin = asyncio.create_task(first.finish())  # waiting for its Finalize reply...
+        second = eng.start_turn(noop)  # ...while the user already talks again
+        await second.feed(SECOND)  # stream 1-2 s
+        await asyncio.sleep(0.01)
+        await eng._on_results(result("end of first", 0.0, 0.8), ws)
+        await eng._on_results(result("first done", 0.8, 0.2, from_finalize=True), ws)
+        await eng._on_results(result("start of second", 1.0, 0.5), ws)
+        assert await fin == "end of first first done"
+        assert second.finals == ["start of second"] and not second.finalized.is_set()
+        await eng.close()
 
     run(go())
 
 
-def test_late_results_after_a_finalize_timeout_stay_with_their_turn(monkeypatch):
+def test_a_finalize_reply_that_never_comes_costs_only_its_own_turn(monkeypatch):
     async def go():
-        eng = engine(FakeSocket())
-        first = eng.start_turn(noop)
+        ws = FakeSocket()
+        eng = engine(ws)
         real_wait_for = asyncio.wait_for
 
         async def instant_timeout(aw, timeout):
             aw.cancel()
             raise TimeoutError
 
+        first = eng.start_turn(noop)
+        await first.feed(SECOND)  # stream 0-1 s
+        await asyncio.sleep(0.01)
         monkeypatch.setattr(asyncio, "wait_for", instant_timeout)
         await first.finish()  # Deepgram is slow: gives up waiting
         monkeypatch.setattr(asyncio, "wait_for", real_wait_for)
+
         second = eng.start_turn(noop)
-        second.finishing = True
-
-        def result(text, **flags):
-            return {"is_final": True, "channel": {"alternatives": [{"transcript": text}]}, **flags}
-
-        await eng._on_results(result("late words of first", from_finalize=True))
-        await eng._on_results(result("second"))
-        assert second.finals == ["second"] and not second.finalized.is_set()
+        await second.feed(SECOND)  # stream 1-2 s
+        fin = asyncio.create_task(second.finish())
+        await asyncio.sleep(0.01)
+        await eng._on_results(result("late words of first", 0.5, 0.5, from_finalize=True), ws)  # dropped
+        await eng._on_results(result("second", 1.0, 0.6), ws)
+        assert not second.finalized.is_set()  # the first turn's late reply didn't end it
+        await eng._on_results(result("done", 1.6, 0.4, from_finalize=True), ws)
+        assert await fin == "second done"
         await eng.close()
 
     run(go())

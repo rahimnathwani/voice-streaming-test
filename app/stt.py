@@ -59,9 +59,11 @@ class STTEngine(Protocol):
 class DeepgramSTT:
     """One WebSocket for the whole session; turns share it.
 
-    Deepgram answers in audio order, so results belong to the oldest turn still open: a turn
-    that is finishing keeps receiving results until its Finalize reply arrives, even if the
-    user has already started the next turn.
+    Turns' audio goes out back to back on the socket, so each result is routed by where it ends
+    in the socket's audio stream (Deepgram's start + duration): it belongs to the last turn whose
+    audio began before that point. A finishing turn keeps getting its own late results while the
+    user already speaks again, and results for a turn that has already ended (Finalize reply
+    timed out) are dropped instead of landing in the next one.
 
     Audio and Finalize messages go through a queue and a sender task, so a slow (re)connect
     delays the transcript, never the caller.
@@ -73,6 +75,7 @@ class DeepgramSTT:
         self.reader = None
         self.keepalive = None
         self.turns: list[DeepgramTurn] = []  # open turns, oldest first
+        self.stream_samples = 0  # audio sent on the current socket
         self.last_send = 0.0
         self.closed = False
         self._connect_lock = asyncio.Lock()
@@ -106,9 +109,14 @@ class DeepgramSTT:
                 continue  # the turn already ended (finished, cancelled or failed): its audio is stale
             try:
                 await self.ensure_connected()
+                if isinstance(item, bytes) and turn.ws is not self.ws:
+                    turn.ws, turn.stream_start = self.ws, self.stream_samples / MIC_SR
                 await self.ws.send(item)
                 self.last_send = time.perf_counter()
-                if isinstance(item, str):
+                if isinstance(item, bytes):
+                    self.stream_samples += len(item) // 2
+                else:
+                    turn.finalize_ws = self.ws
                     turn.finalize_sent.set()
             except Exception as e:  # noqa: BLE001 - costs the open turns, never the session
                 self.log.error("stt_send_error", e, provider="deepgram", queued=self.outq.qsize())
@@ -128,6 +136,7 @@ class DeepgramSTT:
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
             self.ws = await deepgram.open_socket(self.url(), self.key, self.log, "stt_connect")
+            self.stream_samples = 0
             self.last_send = time.perf_counter()
             self.reader = asyncio.create_task(self._read(self.ws))
             if self.keepalive is None or self.keepalive.done():
@@ -141,7 +150,7 @@ class DeepgramSTT:
                 msg = json.loads(raw)
                 typ = msg.get("type")
                 if typ == "Results":
-                    await self._on_results(msg)
+                    await self._on_results(msg, ws)
                 else:
                     self.log.log("dg_stt_event", msg=msg)
         except Exception as e:  # noqa: BLE001
@@ -151,12 +160,16 @@ class DeepgramSTT:
             reason = getattr(ws, "close_reason", None)
             self.log.log("stt_ws_end", provider="deepgram", close_code=code, close_reason=reason)
             for t in self.turns:
-                if t.finalize_sent.is_set():  # its Finalize went out on this socket: no reply will come
+                if t.finalize_ws is ws:  # its Finalize went out on this socket: no reply will come
                     t.finalized.set()
-            self.turns = [t for t in self.turns if not t.finalize_sent.is_set()]
 
-    async def _on_results(self, msg: dict):
+    async def _on_results(self, msg: dict, ws):
         alt = (msg.get("channel") or {}).get("alternatives") or [{}]
+        end = (msg.get("start") or 0.0) + (msg.get("duration") or 0.0)
+        owner = None
+        for t in self.turns:
+            if t.ws is ws and t.stream_start < end - 0.001:
+                owner = t
         self.log.log(
             "dg_stt_result",
             is_final=msg.get("is_final"),
@@ -167,9 +180,10 @@ class DeepgramSTT:
             start=msg.get("start"),
             duration=msg.get("duration"),
             request_id=(msg.get("metadata") or {}).get("request_id"),
+            dropped=owner is None,  # its turn already ended
         )
-        if self.turns:
-            await self.turns[0].on_result(msg, alt[0].get("transcript", ""))
+        if owner is not None:
+            await owner.on_result(msg, alt[0].get("transcript", ""))
 
     async def _keepalive(self):
         while True:
@@ -219,6 +233,9 @@ class DeepgramTurn:
         self.interim = ""
         self.finalized = asyncio.Event()
         self.finalize_sent = asyncio.Event()
+        self.finalize_ws = None  # the socket its Finalize went out on
+        self.ws = None  # the socket its audio is going out on, and where in that stream it began (s)
+        self.stream_start = 0.0
         self.finishing = False
         self.error: Exception | None = None
         self.text = ""
@@ -236,13 +253,11 @@ class DeepgramTurn:
         self.text = " ".join([*self.finals, self.interim]).strip()
         if self.finishing and msg.get("from_finalize"):
             self.finalized.set()
-            self.eng._drop(self)  # later results belong to the next turn
         if not self.finishing:
             await self.on_partial(self.text)
 
     async def finish(self) -> str:
         self.finishing = True
-        abandoned = False
         self.eng.send(self, json.dumps({"type": "Finalize"}))  # queued behind this turn's audio
         try:
             # the reply deadline starts once Finalize is on the wire, not while a reconnect holds it
@@ -253,14 +268,8 @@ class DeepgramTurn:
             await asyncio.wait_for(done, timeout=2.5)
         except TimeoutError:
             self.eng.log.log("stt_finalize_timeout", provider="deepgram")
-            # Deepgram will still answer this Finalize: until it does, its late results must land
-            # here, not in the next turn. Its from_finalize result drops it (on_result); a reply that
-            # never comes is given up on after a while.
-            abandoned = True
-            asyncio.get_running_loop().call_later(10, self.eng._drop, self)
         finally:
-            if not abandoned:
-                self.eng._drop(self)
+            self.eng._drop(self)  # results still arriving for its audio are dropped, not misrouted
         if self.error is not None:
             raise self.error
         return " ".join(self.finals).strip() or self.interim
