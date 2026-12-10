@@ -53,6 +53,7 @@ class TTSStream(ABC):
         self.log, self.turn = log, turn
         self.out: asyncio.Queue = asyncio.Queue()
         self.cancelled = False
+        self.error: BaseException | None = None  # set when the stream ended because synthesis failed
 
     @abstractmethod
     def push(self, idx: int, text: str): ...
@@ -66,6 +67,12 @@ class TTSStream(ABC):
             if item is None:
                 return
             yield item
+
+    def fail(self, e: BaseException):
+        """End the stream early because synthesis failed; the session reads `error`."""
+        if self.error is None:
+            self.error = e
+        self.out.put_nowait(None)
 
     async def cancel(self):
         self.cancelled = True
@@ -181,7 +188,8 @@ class LocalTTSStream(TTSStream):
                 )
         except Exception as e:  # noqa: BLE001
             self.log.error("tts_error", e, turn=self.turn, engine=self.eng.spec["id"])
-        finally:
+            self.fail(e)
+        else:
             self.out.put_nowait(None)
 
     async def cancel(self):
@@ -221,6 +229,7 @@ class DeepgramTTS:
 
     async def _read(self, ws):
         leftover = b""
+        closed_by: BaseException | None = None
         try:
             async for raw in ws:
                 s = self.stream
@@ -246,6 +255,7 @@ class DeepgramTTS:
                     self.log.log("tts_warning", provider="deepgram", msg=msg)
         except Exception as e:  # noqa: BLE001
             self.log.error("tts_ws_closed", e, provider="deepgram")
+            closed_by = e
         finally:
             self.log.log(
                 "tts_ws_end",
@@ -253,8 +263,10 @@ class DeepgramTTS:
                 close_code=getattr(ws, "close_code", None),
                 close_reason=getattr(ws, "close_reason", None),
             )
-            if self.stream:
-                self.stream.out.put_nowait(None)
+            s = self.stream
+            if s is not None and not s.cancelled and not s.done_sent:
+                # mid-reply: the rest of it will never arrive
+                s.fail(closed_by or ConnectionError(f"Deepgram TTS socket closed ({getattr(ws, 'close_code', None)})"))
 
     async def send(self, obj: dict):
         await self.ensure_connected()
@@ -306,7 +318,7 @@ class DeepgramTTSStream(TTSStream):
                 await self.eng.send({"type": "Flush"})
         except Exception as e:  # noqa: BLE001
             self.log.error("tts_error", e, turn=self.turn, engine="deepgram-aura-2")
-            self.out.put_nowait(None)
+            self.fail(e)
 
     def push(self, idx, text):
         self.sendq.put_nowait((idx, text))

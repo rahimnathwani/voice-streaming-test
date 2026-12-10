@@ -207,3 +207,45 @@ def test_deepgram_results_go_to_the_finishing_turn_until_its_finalize_reply():
         eng.log.close()
 
     run(go())
+
+
+def test_stop_while_the_reply_plays_keeps_the_heard_part_in_history():
+    async def go():
+        s = make_session()
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        r = s.response
+        await wait_for(lambda: r.samples_sent == 2 * SEG_SAMPLES)
+        await s.on_client_event({"event": "playback_started", "turn": 1})
+        r.marks["playback_started"] -= 1.5  # pretend 1.5 of the 2 seconds have played
+        await s.stop()
+        assert s.messages[-1] == {"role": "assistant", "content": "First part here. Second part…"}
+        await s.close()
+
+    run(go())
+
+
+class FailingTTSStream(FakeTTSStream):
+    def push(self, idx, text):
+        if idx == 0:
+            super().push(idx, text)
+        else:
+            self.fail(RuntimeError("synthesis blew up"))
+
+
+class FailingTTS(FakeTTS):
+    def open(self, turn):
+        return FailingTTSStream(None, turn)
+
+
+def test_tts_failure_mid_reply_is_reported_and_only_spoken_text_kept():
+    async def go():
+        s = make_session()
+        s.tts = FailingTTS()
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        await wait_for(lambda: s.response is None)
+        assert s.messages[-1] == {"role": "assistant", "content": "First part here.…"}
+        assert any(m["type"] == "error" and "Text-to-speech failed" in m["message"] for m in s.ws.sent)
+        assert any(m["type"] == "turn_metrics" and m["outcome"] == "tts_error" for m in s.ws.sent)
+        await s.close()
+
+    run(go())

@@ -28,14 +28,9 @@ METRICS = [
     "voice_to_voice_ms",
     "underruns",
 ]
-ERROR_EVENTS = {
-    "tts_error",
-    "llm_error",
-    "finish_turn_error",
-    "audio_loop_error",
-    "model_load_error",
-    "stt_ws_closed",
-    "tts_ws_closed",
+# Any event with an "error" key (everything logged through EventLog.error) counts as an error;
+# these are the warnings and stalls that don't carry one.
+WARNING_EVENTS = {
     "stt_finalize_timeout",
     "tts_warning",
     "tts_flush_rate_high",
@@ -45,7 +40,6 @@ ERROR_EVENTS = {
     "client_log",
     "disk_stall",
     "gc_pause",
-    "cleanup_error",
 }
 
 
@@ -143,7 +137,7 @@ def errors(files):
                 continue
             if e["ev"] == "sys_mem" and (e.get("majflt") or 0) > 50:
                 e = {**e, "ev": "sys_mem_paging"}
-            if e["ev"] in ERROR_EVENTS or e["ev"] == "sys_mem_paging" or "error" in e:
+            if "error" in e or e["ev"] in WARNING_EVENTS or e["ev"] == "sys_mem_paging":
                 print(
                     f"{f.name} t={e['t_ms']:.0f} turn={e.get('turn')} {e['ev']}: {json.dumps({k: v for k, v in e.items() if k not in ('ts', 'sid', 'traceback')})[:400]}"
                 )

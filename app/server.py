@@ -84,6 +84,7 @@ async def ws_endpoint(ws: WebSocket):
     finally:
         for t in pending:
             t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
         await s.close()
 
 

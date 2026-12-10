@@ -5,11 +5,13 @@ Conversation rules:
   * On each pause >= pause_ms, Smart Turn decides if the turn is over; max_silence_ms forces it.
   * If the user starts talking again before any reply audio has played, the pending reply is
     cancelled and the new speech is appended to the same user message ("turn resumed").
-  * If reply audio has started playing, new speech (stricter VAD) interrupts it; the assistant
-    message keeps only the text that was actually played, ending with '…'.
+  * While a reply is pending or playing, opening a turn takes the stricter barge-in VAD settings
+    (echo safety). Once reply audio has played, the assistant message keeps only the text that
+    was actually heard, ending with '…'; this also applies when the user presses Stop.
 """
 
 import asyncio
+import contextlib
 import json
 import struct
 import time
@@ -17,7 +19,7 @@ import uuid
 from dataclasses import dataclass, field
 
 import numpy as np
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 
 from . import catalog, gcmon, sysmon
 from .audio import MIC_SR, OUT_SR, from_pcm16, to_pcm16
@@ -33,6 +35,8 @@ from .turn import FRAME_MS, SileroOnnx, SmartTurnOnnx, TurnParams, VadTracker
 AUDIO_KIND_TTS = 1  # first byte of every binary frame sent to the browser
 # Talking over the last ~0.3 s of a finished reply (usually trailing silence) is not an interruption.
 FULLY_HEARD_TAIL_S = 0.3
+# what sending to a closed browser WebSocket raises (Starlette/uvicorn)
+_GONE = (WebSocketDisconnect, RuntimeError, ConnectionError)
 
 # Process-wide Smart Turn model (stateless). Silero VAD is per session (recurrent state).
 _SMART: SmartTurnOnnx | None = None
@@ -125,24 +129,23 @@ class Session:
         self.cleanup: asyncio.Task | None = None  # background interrupt/cancel of the previous reply
         self.state = "idle"
         self.config_lock = asyncio.Lock()
+        self.lifecycle_lock = asyncio.Lock()  # start() and stop() never interleave
         self.log.log("session_start", env=environment_info(), catalog=catalog.public_catalog())
 
     # ------------------------------------------------------------------ io helpers
-    # Sends never raise: a closed socket ends the session through the receive loop in server.py,
-    # and the audio/response tasks must not die halfway because the browser went away first.
+    # Sends to a browser that has gone away are dropped: the receive loop in server.py ends the
+    # session, and the audio/response tasks must not die halfway because the browser left first.
     async def send(self, obj: dict):
+        text = json.dumps(obj)
         async with self.send_lock:
-            try:
-                await self.ws.send_text(json.dumps(obj))
-            except Exception:  # noqa: BLE001
-                pass
+            with contextlib.suppress(*_GONE):
+                await self.ws.send_text(text)
 
     async def send_audio(self, turn: int, audio: np.ndarray):
+        data = struct.pack("<BI", AUDIO_KIND_TTS, turn) + to_pcm16(audio)
         async with self.send_lock:
-            try:
-                await self.ws.send_bytes(struct.pack("<BI", AUDIO_KIND_TTS, turn) + to_pcm16(audio))
-            except Exception:  # noqa: BLE001
-                pass
+            with contextlib.suppress(*_GONE):
+                await self.ws.send_bytes(data)
 
     async def set_state(self, state: str):
         if state != self.state:
@@ -206,6 +209,14 @@ class Session:
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self):
+        async with self.lifecycle_lock:
+            await self._start()
+
+    async def stop(self):
+        async with self.lifecycle_lock:
+            await self._stop()
+
+    async def _start(self):
         if self.running:
             return
         await load_shared_models(self.log)
@@ -218,12 +229,12 @@ class Session:
         self.log.log("listening_start")
         await self.set_state("listening")
 
-    async def stop(self):
+    async def _stop(self):
         was_running, self.running = self.running, False
-        if self.audio_task:
-            self.audio_task.cancel()
-        if self.sysmon_task:
-            self.sysmon_task.cancel()
+        for t in (self.audio_task, self.sysmon_task):
+            if t:
+                t.cancel()
+                await asyncio.gather(t, return_exceptions=True)
         for t in list(self.finishing):  # a turn still being transcribed must not start a reply
             t.cancel()
         await asyncio.gather(*self.finishing, return_exceptions=True)
@@ -283,7 +294,10 @@ class Session:
         except Exception as e:  # noqa: BLE001
             self.log.error("audio_loop_error", e)
             self.running = False  # stop queueing mic audio nobody will read
-            await self.send({"type": "error", "message": f"audio loop crashed, press Start again: {e!r}"})
+            if self.user_turn:
+                await self.user_turn.stt.cancel()
+                self.user_turn = None
+            await self.send({"type": "error", "message": f"Audio loop crashed; press Stop, then Start: {e!r}"})
             await self.set_state("idle")
 
     def _assistant_active(self) -> bool:
@@ -601,6 +615,12 @@ class Session:
         try:
             await asyncio.gather(llm_task, audio_task)
             r.generation_done = True
+            if tts_stream.error is not None:
+                await self.send({"type": "error", "message": f"Text-to-speech failed mid-reply: {tts_stream.error!r}"})
+                # the browser plays what was sent; assume all of it is heard
+                heard = heard_text(r.segments, r.seg_start, r.samples_sent, None)
+                await self._finalize_response(r, heard + "…" if heard else "", "tts_error")
+                return
             self.log.log(
                 "response_generated",
                 turn=r.n,
@@ -690,6 +710,16 @@ class Session:
             r.drain_timer.cancel()
         self.log.log("response_cancelled", turn=r.n, reason=reason, audible=r.audible, text_so_far=r.text)
         await self.send({"type": "interrupt", "turn": r.n, "reason": reason})
+        if r.audible and not r.finalized:
+            # e.g. Stop while the reply plays: the browser's audio is torn down and won't report
+            # how much it played, so estimate it from when playback started
+            played = min(r.samples_sent, int((time.perf_counter() - r.marks["playback_started"]) * OUT_SR))
+            if r.generation_done and played >= r.samples_sent - int(FULLY_HEARD_TAIL_S * OUT_SR):
+                heard = r.text.strip()
+            else:
+                heard = heard_text(r.segments, r.seg_start, r.samples_sent, played)
+                heard = heard + "…" if heard else ""
+            await self._finalize_response(r, heard, reason, played)
         if not r.finalized:
             r.finalized = True
             await self.send({"type": "turn_metrics", "turn": r.n, "outcome": reason, "metrics": {}, "heard_text": None})
