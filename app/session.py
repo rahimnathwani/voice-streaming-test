@@ -72,6 +72,7 @@ class UserTurn:
     partials: int = 0
     first_partial_perf: float | None = None
     feed_failed: bool = False
+    preroll_overlaps_previous: bool = False  # pre-roll reached into the previous turn's speech
 
 
 @dataclass
@@ -123,6 +124,7 @@ class Session:
         self.tracker = VadTracker(self.params)
         self.vad: SileroOnnx | None = None
         self.mic = MicFrames()
+        self.prev_turn_last_voiced = -1  # mic.wav sample of the last speech in the last closed turn
         self.audio_task: asyncio.Task | None = None
         self.sysmon_task: asyncio.Task | None = None
         self.warned_no_stt = False
@@ -370,6 +372,7 @@ class Session:
             speech_start_sample=onset_sample,
             last_voiced_perf=time.perf_counter(),
             last_voiced_sample=end_sample,
+            preroll_overlaps_previous=onset_sample - pre < self.prev_turn_last_voiced,
         )
 
         async def on_partial(text: str, ut=ut):
@@ -432,6 +435,7 @@ class Session:
     async def _close_user_turn(self, reason: str):
         ut = self.user_turn
         self.user_turn = None
+        self.prev_turn_last_voiced = ut.last_voiced_sample
         t_close = time.perf_counter()
         self.log.log(
             "user_turn_close",
@@ -475,7 +479,10 @@ class Session:
                 await self._reply_if_waiting(ut, t_close, t_final)
                 return
             if self.messages and self.messages[-1]["role"] == "user":
-                self.messages[-1]["content"] = join_transcripts(self.messages[-1]["content"], text)
+                prev = self.messages[-1]["content"]
+                # only pre-roll that re-sent the previous turn's last words can repeat them
+                joined = join_transcripts(prev, text) if ut.preroll_overlaps_previous else f"{prev} {text}"
+                self.messages[-1]["content"] = joined
                 merged = True
             else:
                 self.messages.append({"role": "user", "content": text})
@@ -511,7 +518,10 @@ class Session:
             return
         await self._cancel_response("superseded")
         if not self.messages or self.messages[-1]["role"] != "user":
-            return  # the superseded reply was heard and is now the last message: nothing to answer
+            # the superseded reply was heard and is now the last message: nothing to answer
+            if self.user_turn is None:
+                await self.set_state("listening")
+            return
         r = Response(n=ut.n, user_text=self.messages[-1]["content"])
         r.marks.update({"last_voiced": ut.last_voiced_perf, "turn_close": t_close, "stt_final": t_final})
         self.response = r

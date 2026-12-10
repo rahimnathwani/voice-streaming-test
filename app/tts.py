@@ -265,9 +265,10 @@ class DeepgramTTS:
                 close_reason=getattr(ws, "close_reason", None),
             )
             s = self.stream
-            # only if this is still the live socket: an old one finishing its close must not
-            # fail a reply already streaming on its replacement
-            if ws is self.ws and s is not None and not s.cancelled and not s.done_sent:
+            # Fail the reply only if it used this socket: segments sent on it will never be
+            # flushed. An old socket finishing its close must not fail a reply that streams
+            # entirely on its replacement.
+            if s is not None and not s.cancelled and not s.done_sent and ws in s.sockets:
                 # mid-reply: the rest of it will never arrive
                 s.fail(closed_by or ConnectionError(f"Deepgram TTS socket closed ({getattr(ws, 'close_code', None)})"))
 
@@ -307,6 +308,7 @@ class DeepgramTTSStream(TTSStream):
         self.first_audio_logged: set[int] = set()
         self.seg_samples: dict[int, int] = {}
         self.sendq: asyncio.Queue = asyncio.Queue()
+        self.sockets: set = set()  # every socket a segment of this reply was sent on
         self.sender = asyncio.create_task(self._send_loop())
 
     async def _send_loop(self):
@@ -318,6 +320,7 @@ class DeepgramTTSStream(TTSStream):
                 idx, text = item
                 self.pushed.append((idx, text, time.perf_counter()))
                 await self.eng.send({"type": "Speak", "text": text})
+                self.sockets.add(self.eng.ws)
                 await self.eng.send({"type": "Flush"})
         except Exception as e:  # noqa: BLE001
             self.log.error("tts_error", e, turn=self.turn, engine="deepgram-aura-2")

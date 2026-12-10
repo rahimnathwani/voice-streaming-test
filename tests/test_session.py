@@ -286,3 +286,78 @@ def test_join_transcripts_drops_the_words_preroll_repeated():
     assert join_transcripts("tell me What,", "what the weather") == "tell me What, the weather"  # case, punctuation
     assert join_transcripts("tell me", "about Paris") == "tell me about Paris"
     assert join_transcripts("a b c d", "b c d e") == "a b c d e"
+
+
+def merge(overlap: bool, first: str, second: str) -> str:
+    async def go():
+        s = make_session()
+        s.user_turn = user_turn(s, 2, "")
+        await s._finish_user_turn(user_turn(s, 1, first), "smart_turn", time.perf_counter())
+        follow, s.user_turn = s.user_turn, None
+        follow.stt.text, follow.preroll_overlaps_previous = second, overlap
+        await s._finish_user_turn(follow, "smart_turn", time.perf_counter())
+        content = s.messages[0]["content"]
+        await s.close()
+        return content
+
+    out = []
+    run(_collect(go(), out))
+    return out[0]
+
+
+async def _collect(coro, out):
+    out.append(await coro)
+
+
+def test_repeated_words_are_dropped_only_when_preroll_overlapped_the_previous_turn():
+    assert merge(True, "tell me what", "what the weather") == "tell me what the weather"
+    # a real pause: the repeat is the user's own words ("four four... four seven")
+    assert merge(False, "my code is four four", "four seven") == "my code is four four four seven"
+
+
+def test_nothing_to_answer_returns_to_listening():
+    async def go():
+        s = make_session()
+        s.messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello…"}]
+        s.state = "transcribing"
+        await s._start_response(user_turn(s, 2, ""), time.perf_counter(), time.perf_counter())
+        assert s.state == "listening"
+        await s.close()
+
+    run(go())
+
+
+class ClosedSocket:
+    """A Deepgram socket whose close has just completed: iterating it ends at once."""
+
+    close_code, close_reason = 1011, "server error"
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+def test_deepgram_tts_socket_closing_fails_only_replies_that_used_it():
+    from app.eventlog import EventLog
+    from app.tts import DeepgramTTS
+
+    async def go():
+        eng = DeepgramTTS({"id": "deepgram-aura-2"}, "aura-2-thalia-en", "key", EventLog("dgtts"))
+        old, new = ClosedSocket(), ClosedSocket()
+        reply = eng.open(1)
+        reply.sockets = {old, new}  # sent a segment on the old socket, then reconnected
+        eng.ws = new
+        await eng._read(old)
+        assert isinstance(reply.error, ConnectionError)
+
+        other = eng.open(2)
+        other.sockets = {new}  # streamed entirely on the new socket
+        await eng._read(old)
+        assert other.error is None
+        for r in (reply, other):
+            await r.cancel()
+        eng.log.close()
+
+    run(go())
