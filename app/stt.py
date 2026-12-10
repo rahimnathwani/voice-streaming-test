@@ -100,13 +100,25 @@ class DeepgramSTT:
 
     async def _send_loop(self):
         while True:
-            item = await self.outq.get()
+            turn, item = await self.outq.get()
+            if turn not in self.turns:
+                continue  # the turn already ended (finished, cancelled or failed): its audio is stale
             try:
                 await self.ensure_connected()
                 await self.ws.send(item)
                 self.last_send = time.perf_counter()
-            except Exception as e:  # noqa: BLE001 - drop this item, retry the connection on the next
+                if isinstance(item, str):
+                    turn.finalize_sent.set()
+            except Exception as e:  # noqa: BLE001 - costs the open turns, never the session
                 self.log.error("stt_send_error", e, provider="deepgram", queued=self.outq.qsize())
+                self._fail_turns(e)
+
+    def _fail_turns(self, e: Exception):
+        """The audio queued for every open turn can't be sent: end them all with the error."""
+        for t in self.turns:
+            t.error = e
+            t.finalized.set()
+        self.turns.clear()
 
     async def ensure_connected(self):
         async with self._connect_lock:
@@ -138,7 +150,7 @@ class DeepgramSTT:
             reason = getattr(ws, "close_reason", None)
             self.log.log("stt_ws_end", provider="deepgram", close_code=code, close_reason=reason)
             for t in self.turns:
-                if t.finishing:  # its Finalize reply can't come on this socket any more
+                if t.finalize_sent.is_set():  # its Finalize went out on this socket: no reply will come
                     t.finalized.set()
 
     async def _on_results(self, msg: dict):
@@ -170,8 +182,10 @@ class DeepgramSTT:
                 except Exception as e:  # noqa: BLE001
                     self.log.error("stt_keepalive_error", e)
 
-    def send(self, item: bytes | str):
-        self.outq.put_nowait(item)
+    def send(self, turn: "DeepgramTurn", item: bytes | str):
+        if turn.error is not None:
+            raise turn.error
+        self.outq.put_nowait((turn, item))
 
     def start_turn(self, on_partial: PartialCb) -> "DeepgramTurn":
         turn = DeepgramTurn(self, on_partial)
@@ -187,6 +201,7 @@ class DeepgramSTT:
         for t in (self.keepalive, self.reader, self.sender):
             if t:
                 t.cancel()
+        self._fail_turns(RuntimeError("Deepgram STT engine was closed (engine switched?)"))
         if self.ws is not None:
             try:
                 await self.ws.send(json.dumps({"type": "CloseStream"}))
@@ -201,11 +216,13 @@ class DeepgramTurn:
         self.finals: list[str] = []
         self.interim = ""
         self.finalized = asyncio.Event()
+        self.finalize_sent = asyncio.Event()
         self.finishing = False
+        self.error: Exception | None = None
         self.text = ""
 
     async def feed(self, pcm):
-        self.eng.send(to_pcm16(pcm))
+        self.eng.send(self, to_pcm16(pcm))
 
     async def on_result(self, msg: dict, transcript: str):
         if msg.get("is_final"):
@@ -223,13 +240,20 @@ class DeepgramTurn:
 
     async def finish(self) -> str:
         self.finishing = True
-        self.eng.send(json.dumps({"type": "Finalize"}))  # queued behind this turn's audio
+        self.eng.send(self, json.dumps({"type": "Finalize"}))  # queued behind this turn's audio
         try:
-            await asyncio.wait_for(self.finalized.wait(), timeout=2.5)
+            # the reply deadline starts once Finalize is on the wire, not while a reconnect holds it
+            sent = asyncio.ensure_future(self.finalize_sent.wait())
+            done = asyncio.ensure_future(self.finalized.wait())
+            await asyncio.wait({sent, done}, return_when=asyncio.FIRST_COMPLETED)
+            sent.cancel()
+            await asyncio.wait_for(done, timeout=2.5)
         except TimeoutError:
             self.eng.log.log("stt_finalize_timeout", provider="deepgram")
         finally:
             self.eng._drop(self)
+        if self.error is not None:
+            raise self.error
         return " ".join(self.finals).strip() or self.interim
 
     async def cancel(self):
