@@ -132,3 +132,7 @@ Run each with `uv run python scripts/<name>.py`. The ones that call Claude cost 
 - **`scripts/probe_thinking_display.py`:** A/B test of thinking summary latency.
 - **`scripts/probe_ttft.py`:** replays a logged request to A/B test first-token time with prompt caching and the server-side fallback on and off.
 - **`scripts/probe_local.py`:** load time and speed of each local model. Writes to `VST_PROBE_DIR` (default `logs/probe`).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

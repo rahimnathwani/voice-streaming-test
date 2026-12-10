@@ -2,6 +2,7 @@
 name = "voice-streaming-test"
 version = "0.1.0"
 description = "Local voice demo: streaming STT, Claude, streaming TTS, with per-turn latency logging"
+license = "MIT"
 authors = [
     { name = "Rahim Nathwani", email = "rahim@encona.com" }
 ]
