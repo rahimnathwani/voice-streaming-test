@@ -7,12 +7,13 @@ produces them, and reads (segment_index, float32 audio @ 24 kHz) chunks back as 
 import asyncio
 import json
 import time
+from abc import ABC, abstractmethod
 from typing import Protocol
 from urllib.parse import urlencode
 
 import numpy as np
 
-from . import mlxworker
+from . import deepgram, mlxworker
 from .audio import OUT_SR, from_pcm16
 from .eventlog import EventLog
 
@@ -20,17 +21,9 @@ _MODEL_CACHE: dict[str, object] = {}
 
 
 def _load_mlx_tts(repo: str):
-    if repo in _MODEL_CACHE:
-        return _MODEL_CACHE[repo], False
-    for k in list(_MODEL_CACHE):
-        del _MODEL_CACHE[k]
-    import mlx.core as mx
     from mlx_audio.tts import load
 
-    mx.clear_cache()
-    m = load(repo)
-    _MODEL_CACHE[repo] = m
-    return m, True
+    return mlxworker.load_exclusive(_MODEL_CACHE, repo, load)
 
 
 def _next_audio(gen):
@@ -53,19 +46,19 @@ class TTSEngine(Protocol):
     async def close(self) -> None: ...
 
 
-class TTSStream:
-    """Base: segments in via push()/end(), (seg_idx, audio) out via chunks()."""
+class TTSStream(ABC):
+    """One reply: segments in via push()/end(), (seg_idx, audio) out via chunks()."""
 
     def __init__(self, log: EventLog, turn: int):
         self.log, self.turn = log, turn
         self.out: asyncio.Queue = asyncio.Queue()
         self.cancelled = False
 
-    def push(self, idx: int, text: str):
-        raise NotImplementedError
+    @abstractmethod
+    def push(self, idx: int, text: str): ...
 
-    def end(self):
-        raise NotImplementedError
+    @abstractmethod
+    def end(self): ...  # no more segments will be pushed
 
     async def chunks(self):
         while True:
@@ -199,14 +192,15 @@ class LocalTTSStream(TTSStream):
 
 # ================================================================== Deepgram Aura-2
 class DeepgramTTS:
-    def __init__(self, spec: dict, voice: str, opts: dict, api_key: str, log: EventLog):
-        self.spec, self.voice, self.opts, self.key, self.log = spec, voice, opts, api_key, log
+    def __init__(self, spec: dict, voice: str, api_key: str, log: EventLog):
+        self.spec, self.voice, self.key, self.log = spec, voice, api_key, log
         self.ws = None
         self.reader = None
         self.stream: DeepgramTTSStream | None = None
         self.flush_times: list[float] = []
         self._lock = asyncio.Lock()
         self.clearing = False
+        self.closed = False
 
     def url(self):
         return "wss://api.deepgram.com/v1/speak?" + urlencode(
@@ -217,23 +211,12 @@ class DeepgramTTS:
         await self.ensure_connected()
 
     async def ensure_connected(self):
-        from websockets.asyncio.client import connect
-
         async with self._lock:
+            if self.closed:
+                raise RuntimeError("Deepgram TTS engine is closed")
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
-            t0 = time.perf_counter()
-            self.ws = await connect(
-                self.url(), additional_headers={"Authorization": f"Token {self.key}"}, max_size=None
-            )
-            rid = self.ws.response.headers.get("dg-request-id") if self.ws.response else None
-            self.log.log(
-                "tts_connect",
-                provider="deepgram",
-                url=self.url(),
-                connect_ms=round((time.perf_counter() - t0) * 1000, 1),
-                request_id=rid,
-            )
+            self.ws = await deepgram.open_socket(self.url(), self.key, self.log, "tts_connect")
             self.reader = asyncio.create_task(self._read(self.ws))
 
     async def _read(self, ws):
@@ -287,6 +270,7 @@ class DeepgramTTS:
         return self.stream
 
     async def close(self):
+        self.closed = True
         if self.reader:
             self.reader.cancel()
         if self.ws is not None:
@@ -395,5 +379,5 @@ class DeepgramTTSStream(TTSStream):
 
 def make_tts(spec: dict, voice: str, opts: dict, keys: dict, log: EventLog) -> TTSEngine:
     if spec["kind"] == "deepgram":
-        return DeepgramTTS(spec, voice, opts, keys["DEEPGRAM_API_KEY"], log)
+        return DeepgramTTS(spec, voice, keys["DEEPGRAM_API_KEY"], log)
     return LocalTTS(spec, voice, opts, log)

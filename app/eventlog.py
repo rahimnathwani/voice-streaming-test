@@ -8,7 +8,7 @@ Layout:
       turn_<n>_tts.wav        audio sent to the browser for turn n (24 kHz)
 
 Every event has: ts (ISO wall clock), t_ms (ms since session start, monotonic), sid, turn, ev.
-Mic-aligned events also carry mic_sample (index into mic.wav) so audio and events line up.
+Turn events carry mic_sample_* fields (sample indexes into mic.wav) so audio and events line up.
 
 All disk writes happen on one background thread: a slow disk can delay the log, never the
 audio path. A write that takes over 100 ms is itself logged as `disk_stall`.
@@ -68,9 +68,6 @@ class EventLog:
 
     def now_ms(self) -> float:
         return (time.perf_counter() - self.t0) * 1000
-
-    def ms_at(self, perf: float) -> float:
-        return (perf - self.t0) * 1000
 
     def _record(self, ev: str, turn: int | None, fields: dict) -> str:
         rec = {

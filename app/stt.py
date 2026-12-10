@@ -15,7 +15,7 @@ from urllib.parse import urlencode
 
 import numpy as np
 
-from . import mlxworker
+from . import deepgram, mlxworker
 from .audio import MIC_SR, to_pcm16
 from .eventlog import EventLog
 
@@ -25,23 +25,17 @@ _MODEL_CACHE: dict[str, object] = {}  # repo -> loaded model (process-wide, MLX 
 
 
 def _load_mlx_stt(spec: dict):
-    repo = spec["repo"]
-    if repo in _MODEL_CACHE:
-        return _MODEL_CACHE[repo], False
-    # one STT model resident at a time: drop the old one before loading the new
-    for k in list(_MODEL_CACHE):
-        del _MODEL_CACHE[k]
-    import mlx.core as mx
-    from mlx_audio.stt import load
+    def load(repo: str):
+        from mlx_audio.stt import load
 
-    mx.clear_cache()
-    model = load(repo)
-    if spec.get("processor_repo"):
-        from transformers import WhisperProcessor
+        model = load(repo)
+        if spec.get("processor_repo"):
+            from transformers import WhisperProcessor
 
-        model._processor = WhisperProcessor.from_pretrained(spec["processor_repo"])
-    _MODEL_CACHE[repo] = model
-    return model, True
+            model._processor = WhisperProcessor.from_pretrained(spec["processor_repo"])
+        return model
+
+    return mlxworker.load_exclusive(_MODEL_CACHE, spec["repo"], load)
 
 
 class STTTurn(Protocol):
@@ -62,13 +56,21 @@ class STTEngine(Protocol):
 
 # ================================================================== Deepgram
 class DeepgramSTT:
-    def __init__(self, spec: dict, opts: dict, api_key: str, log: EventLog):
-        self.spec, self.opts, self.key, self.log = spec, opts, api_key, log
+    """One WebSocket for the whole session; turns share it.
+
+    Deepgram answers in audio order, so results belong to the oldest turn still open: a turn
+    that is finishing keeps receiving results until its Finalize reply arrives, even if the
+    user has already started the next turn.
+    """
+
+    def __init__(self, spec: dict, api_key: str, log: EventLog):
+        self.spec, self.key, self.log = spec, api_key, log
         self.ws = None
         self.reader = None
         self.keepalive = None
-        self.turn: DeepgramTurn | None = None
+        self.turns: list[DeepgramTurn] = []  # open turns, oldest first
         self.last_send = 0.0
+        self.closed = False
         self._connect_lock = asyncio.Lock()
 
     def url(self) -> str:
@@ -90,23 +92,12 @@ class DeepgramSTT:
         await self.ensure_connected()
 
     async def ensure_connected(self):
-        from websockets.asyncio.client import connect
-
         async with self._connect_lock:
+            if self.closed:
+                raise RuntimeError("Deepgram STT engine is closed")
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
-            t0 = time.perf_counter()
-            self.ws = await connect(
-                self.url(), additional_headers={"Authorization": f"Token {self.key}"}, max_size=None
-            )
-            rid = self.ws.response.headers.get("dg-request-id") if self.ws.response else None
-            self.log.log(
-                "stt_connect",
-                provider="deepgram",
-                url=self.url(),
-                connect_ms=round((time.perf_counter() - t0) * 1000, 1),
-                request_id=rid,
-            )
+            self.ws = await deepgram.open_socket(self.url(), self.key, self.log, "stt_connect")
             self.last_send = time.perf_counter()
             self.reader = asyncio.create_task(self._read(self.ws))
             if self.keepalive is None or self.keepalive.done():
@@ -120,20 +111,7 @@ class DeepgramSTT:
                 msg = json.loads(raw)
                 typ = msg.get("type")
                 if typ == "Results":
-                    alt = (msg.get("channel") or {}).get("alternatives") or [{}]
-                    self.log.log(
-                        "dg_stt_result",
-                        is_final=msg.get("is_final"),
-                        speech_final=msg.get("speech_final"),
-                        from_finalize=msg.get("from_finalize"),
-                        transcript=alt[0].get("transcript", ""),
-                        confidence=alt[0].get("confidence"),
-                        start=msg.get("start"),
-                        duration=msg.get("duration"),
-                        request_id=(msg.get("metadata") or {}).get("request_id"),
-                    )
-                    if self.turn:
-                        await self.turn.on_result(msg, alt[0].get("transcript", ""))
+                    await self._on_results(msg)
                 else:
                     self.log.log("dg_stt_event", msg=msg)
         except Exception as e:  # noqa: BLE001
@@ -142,8 +120,24 @@ class DeepgramSTT:
             code = getattr(ws, "close_code", None)
             reason = getattr(ws, "close_reason", None)
             self.log.log("stt_ws_end", provider="deepgram", close_code=code, close_reason=reason)
-            if self.turn:
-                self.turn.finalized.set()
+            for t in self.turns:
+                t.finalized.set()
+
+    async def _on_results(self, msg: dict):
+        alt = (msg.get("channel") or {}).get("alternatives") or [{}]
+        self.log.log(
+            "dg_stt_result",
+            is_final=msg.get("is_final"),
+            speech_final=msg.get("speech_final"),
+            from_finalize=msg.get("from_finalize"),
+            transcript=alt[0].get("transcript", ""),
+            confidence=alt[0].get("confidence"),
+            start=msg.get("start"),
+            duration=msg.get("duration"),
+            request_id=(msg.get("metadata") or {}).get("request_id"),
+        )
+        if self.turns:
+            await self.turns[0].on_result(msg, alt[0].get("transcript", ""))
 
     async def _keepalive(self):
         while True:
@@ -164,10 +158,16 @@ class DeepgramSTT:
         self.last_send = time.perf_counter()
 
     def start_turn(self, on_partial: PartialCb) -> "DeepgramTurn":
-        self.turn = DeepgramTurn(self, on_partial)
-        return self.turn
+        turn = DeepgramTurn(self, on_partial)
+        self.turns.append(turn)
+        return turn
+
+    def _drop(self, turn: "DeepgramTurn"):
+        if turn in self.turns:
+            self.turns.remove(turn)
 
     async def close(self):
+        self.closed = True
         for t in (self.keepalive, self.reader):
             if t:
                 t.cancel()
@@ -201,6 +201,7 @@ class DeepgramTurn:
         self.text = " ".join([*self.finals, self.interim]).strip()
         if self.finishing and msg.get("from_finalize"):
             self.finalized.set()
+            self.eng._drop(self)  # later results belong to the next turn
         if not self.finishing:
             await self.on_partial(self.text)
 
@@ -211,11 +212,12 @@ class DeepgramTurn:
             await asyncio.wait_for(self.finalized.wait(), timeout=2.5)
         except TimeoutError:
             self.eng.log.log("stt_finalize_timeout", provider="deepgram")
-        self.eng.turn = None
+        finally:
+            self.eng._drop(self)
         return " ".join(self.finals).strip() or self.interim
 
     async def cancel(self):
-        self.eng.turn = None
+        self.eng._drop(self)
 
 
 # ================================================================== MLX streaming session (Nemotron)
@@ -290,8 +292,7 @@ class MlxSessionTurn:
             self.wake.set()
 
     async def _pump(self):
-        if self.session is None:
-            self.session, _ = await mlxworker.run(self.eng.model.create_streaming_session, **self.eng._session_kwargs())
+        self.session, _ = await mlxworker.run(self.eng.model.create_streaming_session, **self.eng._session_kwargs())
         s = self.session
         while True:
             await self.wake.wait()
@@ -403,7 +404,6 @@ class MlxRedecodeTurn:
         self.text = ""
         self.decodes: list[dict] = []
         self.loop_task = asyncio.create_task(self._loop())
-        self.lock = asyncio.Lock()
 
     async def feed(self, pcm):
         self.chunks.append(pcm)
@@ -425,23 +425,19 @@ class MlxRedecodeTurn:
         return text
 
     async def _loop(self):
-        try:
-            while True:
-                await asyncio.sleep(self.eng.interval_ms / 1000)
-                if self.n - self.decoded_n < MIC_SR * 0.15:  # need >=150 ms of new audio
-                    continue
-                async with self.lock:
-                    text = await self._decode_now("partial")
-                if text:
-                    self.text = text
-                    await self.on_partial(text)
-        except asyncio.CancelledError:
-            pass
+        while True:
+            await asyncio.sleep(self.eng.interval_ms / 1000)
+            if self.n - self.decoded_n < MIC_SR * 0.15:  # need >=150 ms of new audio
+                continue
+            text = await self._decode_now("partial")
+            if text:
+                self.text = text
+                await self.on_partial(text)
 
     async def finish(self) -> str:
+        # A partial decode still running on the MLX thread finishes first: the thread is serial.
         self.loop_task.cancel()
-        async with self.lock:
-            self.text = await self._decode_now("final")
+        self.text = await self._decode_now("final")
         self.eng.log.log(
             "stt_redecode_stats", engine=self.eng.spec["id"], interval_ms=self.eng.interval_ms, decodes=self.decodes
         )
@@ -453,7 +449,7 @@ class MlxRedecodeTurn:
 
 def make_stt(spec: dict, opts: dict, keys: dict, log: EventLog) -> STTEngine:
     if spec["kind"] == "deepgram":
-        return DeepgramSTT(spec, opts, keys["DEEPGRAM_API_KEY"], log)
+        return DeepgramSTT(spec, keys["DEEPGRAM_API_KEY"], log)
     if spec["kind"] == "mlx_session":
         return MlxSessionSTT(spec, opts, log)
     if spec["kind"] == "mlx_redecode":

@@ -45,6 +45,7 @@ def freeze(log=None, why: str = ""):
     if not FREEZE:
         return
     t0 = time.perf_counter()
+    gc.unfreeze()  # let swapped-out models (now unreferenced, often cyclic) be collected
     gc.collect()
     gc.freeze()
     if log is not None:

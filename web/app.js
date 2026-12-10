@@ -200,7 +200,13 @@ function connect() {
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => { setState("connected"); updateButtons(); pushConfig(); };
-  ws.onclose = () => { setState("disconnected"); running = false; updateButtons(); setTimeout(connect, 1500); };
+  ws.onclose = () => {
+    // the server-side session is gone: release the mic so a later Start builds a fresh pipeline
+    setState("disconnected");
+    teardownAudio();
+    turns.clear(); // the next session numbers its turns from 1 again; old bubbles stay visible
+    setTimeout(connect, 1500);
+  };
   ws.onmessage = (e) => (typeof e.data === "string" ? onJson(JSON.parse(e.data)) : onBinary(e.data));
 }
 
@@ -355,7 +361,7 @@ function toast(msg) {
 
 // ------------------------------------------------------------------ audio
 async function start() {
-  if (!configValid()) return;
+  if (!configValid() || micCtx) return;
   try {
     pushConfig();
     micCtx = new AudioContext();
@@ -408,14 +414,18 @@ async function start() {
 }
 
 async function stop() {
-  running = false;
   send({ type: "stop" });
+  await teardownAudio();
+}
+
+async function teardownAudio() {
+  running = false;
   micStream?.getTracks().forEach((t) => t.stop());
-  await micCtx?.close().catch(() => {});
-  await playCtx?.close().catch(() => {});
+  const ctxs = [micCtx, playCtx];
   micCtx = playCtx = micNode = playNode = micStream = null;
   $("level").style.width = "0";
   updateButtons();
+  for (const c of ctxs) await c?.close().catch(() => {});
 }
 
 setInterval(() => send({ type: "ping", t: performance.now() }), 10000);

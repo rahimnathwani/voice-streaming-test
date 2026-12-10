@@ -32,7 +32,7 @@ async def run(
     utt, sr = sf.read(wav, dtype="float32")
     if sr != 16000:
         raise SystemExit(f"{wav}: expected 16 kHz, got {sr}")
-    results = {"metrics": [], "errors": [], "finals": [], "texts": {}}
+    results = {"metrics": [], "errors": [], "finals": [], "final_turns": [], "texts": {}}
     async with connect(URL, max_size=None) as ws:
         cfg = {
             "llm": {"model": model, "reasoning": reasoning, "show_thinking": False},
@@ -72,6 +72,8 @@ async def run(
                 elif t == "stt_final":
                     print(f"  [turn {m['turn']}] STT final ({m['finalize_ms']} ms): {m['text']!r}")
                     results["finals"].append(m["text"])
+                    if m["text"]:
+                        results["final_turns"].append(m["turn"])
                 elif t == "llm_text":
                     results["texts"][m["turn"]] = results["texts"].get(m["turn"], "") + m["delta"]
                 elif t == "tts_end":
@@ -147,14 +149,19 @@ async def run(
                 await stream(np.zeros(1600, np.float32))
             await stream(np.zeros(int(1.0 * 16000), np.float32))
             await stream(utt)
-        # keep feeding silence until all turns are finalized
-        expected = 2 if barge_in else 1
+        # keep feeding silence until the reply to the last transcribed turn is finished. Counting
+        # finished turns isn't enough: a fast reply can play during the utterance's pause and be
+        # interrupted by its second half, which then needs its own reply.
         t_wait = time.perf_counter()
         final_outcomes = ("completed", "interrupted", "no_audio", "drain_timeout")
-        while (
-            sum(m["outcome"] in final_outcomes for m in results["metrics"]) < expected
-            and time.perf_counter() - t_wait < 60
-        ):
+
+        def settled() -> bool:
+            if not results["final_turns"]:
+                return False
+            last = max(results["final_turns"])
+            return any(m["turn"] == last and m["outcome"] in final_outcomes for m in results["metrics"])
+
+        while not settled() and time.perf_counter() - t_wait < 60:
             await stream(np.zeros(3200, np.float32))
         await ws.send(json.dumps({"type": "stop"}))
         await asyncio.sleep(0.3)

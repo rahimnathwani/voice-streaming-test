@@ -5,13 +5,14 @@ delay speech detection, endpointing, or barge-in. The session drives this frame 
 (512 samples = 32 ms at 16 kHz).
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
 from .audio import MIC_SR
 
 FRAME = 512
+_SR_INPUT = np.array(MIC_SR, dtype=np.int64)
 FRAME_MS = 1000 * FRAME / MIC_SR  # 32 ms
 
 
@@ -19,33 +20,34 @@ class SileroOnnx:
     """Silero VAD v5 via onnxruntime on CPU (~0.1 ms per 32 ms frame).
 
     Runs inline on the event loop, deliberately off the MLX thread, so voice activity and
-    barge-in detection never wait behind TTS/STT GPU work. One instance per session (stateful).
+    barge-in detection never queue behind STT/TTS GPU work. One instance per session (stateful).
     """
 
     REPO, FILE = "onnx-community/silero-vad", "onnx/model.onnx"
     _session = None
 
-    def __init__(self):
+    @classmethod
+    def load_session(cls):
+        """Load the shared ONNX session (once per process); instances only hold recurrent state."""
         import onnxruntime as ort
         from huggingface_hub import hf_hub_download
 
-        if SileroOnnx._session is None:
+        if cls._session is None:
             so = ort.SessionOptions()
             so.intra_op_num_threads = 1
-            SileroOnnx._session = ort.InferenceSession(
-                hf_hub_download(self.REPO, self.FILE), so, providers=["CPUExecutionProvider"]
+            cls._session = ort.InferenceSession(
+                hf_hub_download(cls.REPO, cls.FILE), so, providers=["CPUExecutionProvider"]
             )
-        self.sess = SileroOnnx._session
-        self.reset()
+        return cls._session
 
-    def reset(self):
+    def __init__(self):
+        self.sess = self.load_session()
         self.state = np.zeros((2, 1, 128), np.float32)
         self.ctx = np.zeros(64, np.float32)
-        self.sr = np.array(MIC_SR, dtype=np.int64)
 
     def prob(self, frame: np.ndarray) -> float:
         x = np.concatenate([self.ctx, frame.astype(np.float32)])[None, :]
-        out, self.state = self.sess.run(None, {"input": x, "state": self.state, "sr": self.sr})
+        out, self.state = self.sess.run(None, {"input": x, "state": self.state, "sr": _SR_INPUT})
         self.ctx = frame[-64:].astype(np.float32)
         return float(out.reshape(-1)[0])
 
@@ -119,7 +121,6 @@ class VadTracker:
     speech_run_ms: float = 0.0
     silence_run_ms: float = 0.0
     in_speech: bool = False  # VAD-level speech (hysteresis), independent of user turns
-    last_probs: list = field(default_factory=list)
 
     def push(self, prob: float, strict: bool) -> None:
         thr = self.params.barge_in_threshold if strict else self.params.vad_threshold

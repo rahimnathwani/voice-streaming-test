@@ -23,7 +23,7 @@ import numpy as np
 from fastapi import WebSocket
 
 from . import catalog, gcmon, mlxworker
-from .audio import MIC_SR, OUT_SR, to_pcm16
+from .audio import MIC_SR, OUT_SR, from_pcm16, to_pcm16
 from .eventlog import EventLog, environment_info
 from .llm import DEFAULT_SYSTEM, Claude, build_params
 from .segmenter import Segmenter
@@ -44,7 +44,7 @@ async def load_shared_models(log: EventLog | None = None):
     if _SMART is None:
         t0 = time.perf_counter()
         _SMART = await asyncio.to_thread(SmartTurnOnnx)
-        SileroOnnx()  # loads the shared ONNX session
+        SileroOnnx.load_session()
         if log:
             log.log(
                 "model_load",
@@ -68,6 +68,7 @@ class UserTurn:
     smart_calls: list = field(default_factory=list)
     partials: int = 0
     first_partial_perf: float | None = None
+    feed_failed: bool = False
 
 
 @dataclass
@@ -173,55 +174,39 @@ class Session:
             spec = catalog.STT_BY_ID.get(stt_cfg.get("id"))
             key = json.dumps([stt_cfg.get("id"), stt_cfg.get("options")], sort_keys=True)
             if spec and key != self.stt_key:
-                await self._swap_stt(spec, stt_cfg.get("options") or {}, key)
+                await self._swap(
+                    "stt", spec, key, lambda: make_stt(spec, stt_cfg.get("options") or {}, self.keys, self.log)
+                )
 
             tts_cfg = cfg.get("tts") or {}
             spec = catalog.TTS_BY_ID.get(tts_cfg.get("id"))
             key = json.dumps([tts_cfg.get("id"), tts_cfg.get("voice"), tts_cfg.get("options")], sort_keys=True)
             if spec and key != self.tts_key:
-                await self._swap_tts(
-                    spec, tts_cfg.get("voice") or spec["voices"][0][0], tts_cfg.get("options") or {}, key
-                )
+                voice = tts_cfg.get("voice") or spec["voices"][0][0]
+                opts = tts_cfg.get("options") or {}
+                await self._swap("tts", spec, key, lambda: make_tts(spec, voice, opts, self.keys, self.log))
 
-    async def _swap_stt(self, spec, opts, key):
-        await self.send({"type": "model_status", "kind": "stt", "id": spec["id"], "status": "loading"})
+    async def _swap(self, kind: str, spec: dict, key: str, make):
+        """Replace the STT or TTS engine. The old one is closed first, so a failed load leaves none."""
+        status = {"type": "model_status", "kind": kind, "id": spec["id"]}
+        await self.send({**status, "status": "loading"})
         t0 = time.perf_counter()
-        old = self.stt
-        self.stt, self.stt_key = None, None
+        old = getattr(self, kind)
+        setattr(self, kind, None)
+        setattr(self, f"{kind}_key", None)
         if old:
             await old.close()
         try:
-            eng = make_stt(spec, opts, self.keys, self.log)
+            eng = make()
             await eng.load()
-            self.stt, self.stt_key = eng, key
-            gcmon.freeze(self.log, f"stt {spec['id']}")
-            ms = round((time.perf_counter() - t0) * 1000)
-            await self.send({"type": "model_status", "kind": "stt", "id": spec["id"], "status": "ready", "ms": ms})
         except Exception as e:  # noqa: BLE001
-            self.log.error("model_load_error", e, kind="stt", engine=spec["id"])
-            await self.send(
-                {"type": "model_status", "kind": "stt", "id": spec["id"], "status": "error", "message": repr(e)}
-            )
-
-    async def _swap_tts(self, spec, voice, opts, key):
-        await self.send({"type": "model_status", "kind": "tts", "id": spec["id"], "status": "loading"})
-        t0 = time.perf_counter()
-        old = self.tts
-        self.tts, self.tts_key = None, None
-        if old:
-            await old.close()
-        try:
-            eng = make_tts(spec, voice, opts, self.keys, self.log)
-            await eng.load()
-            self.tts, self.tts_key = eng, key
-            gcmon.freeze(self.log, f"tts {spec['id']}")
-            ms = round((time.perf_counter() - t0) * 1000)
-            await self.send({"type": "model_status", "kind": "tts", "id": spec["id"], "status": "ready", "ms": ms})
-        except Exception as e:  # noqa: BLE001
-            self.log.error("model_load_error", e, kind="tts", engine=spec["id"])
-            await self.send(
-                {"type": "model_status", "kind": "tts", "id": spec["id"], "status": "error", "message": repr(e)}
-            )
+            self.log.error("model_load_error", e, kind=kind, engine=spec["id"])
+            await self.send({**status, "status": "error", "message": repr(e)})
+            return
+        setattr(self, kind, eng)
+        setattr(self, f"{kind}_key", key)
+        gcmon.freeze(self.log, f"{kind} {spec['id']}")
+        await self.send({**status, "status": "ready", "ms": round((time.perf_counter() - t0) * 1000)})
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self):
@@ -229,6 +214,9 @@ class Session:
             return
         await load_shared_models(self.log)
         self.vad = SileroOnnx()
+        self.tracker = VadTracker(self.params)
+        self.audio_q = asyncio.Queue()  # drop audio that arrived while stopped
+        self.vad_buf = np.zeros(0, np.float32)
         self.running = True
         self.audio_task = asyncio.create_task(self._audio_loop())
         self.sysmon_task = asyncio.create_task(self._sysmon())
@@ -236,16 +224,22 @@ class Session:
         await self.set_state("listening")
 
     async def stop(self):
-        self.running = False
+        was_running, self.running = self.running, False
         if self.audio_task:
             self.audio_task.cancel()
         if self.sysmon_task:
             self.sysmon_task.cancel()
+        for t in list(self.finishing):  # a turn still being transcribed must not start a reply
+            t.cancel()
+        await asyncio.gather(*self.finishing, return_exceptions=True)
+        if self.cleanup is not None:  # an interrupted reply's heard text still goes into history
+            await asyncio.gather(self.cleanup, return_exceptions=True)
         await self._cancel_response("stopped")
         if self.user_turn:
             await self.user_turn.stt.cancel()
             self.user_turn = None
-        self.log.log("listening_stop")
+        if was_running:
+            self.log.log("listening_stop")
         await self.set_state("idle")
 
     async def reset_conversation(self):
@@ -267,11 +261,12 @@ class Session:
 
     # ------------------------------------------------------------------ mic path
     def on_mic(self, data: bytes):
+        start = self.log.mic_samples  # index of this packet's first sample in mic.wav
         pcm16 = np.frombuffer(data, dtype="<i2")
         self.log.mic_write(pcm16)
         self.arrivals.append((self.log.mic_samples, time.perf_counter()))
         if self.running:
-            self.audio_q.put_nowait(pcm16.astype(np.float32) / 32768.0)  # same scale as audio.from_pcm16
+            self.audio_q.put_nowait((start, from_pcm16(data)))
 
     async def _sysmon(self, every_s: float = 5.0):
         """Machine-level context for stalls: this process's major page faults (memory swapped or
@@ -322,7 +317,11 @@ class Session:
                 chunks = [await self.audio_q.get()]
                 while not self.audio_q.empty():
                     chunks.append(self.audio_q.get_nowait())
-                self.vad_buf = np.concatenate([self.vad_buf, *chunks])
+                for start, pcm in chunks:
+                    if start != self.vad_buf_start + len(self.vad_buf):
+                        # first packet after (re)start: anchor frame positions to mic.wav
+                        self.vad_buf, self.vad_buf_start = np.zeros(0, np.float32), start
+                    self.vad_buf = np.concatenate([self.vad_buf, pcm])
                 n = len(self.vad_buf) // FRAME
                 if n == 0:
                     continue
@@ -342,7 +341,9 @@ class Session:
             pass
         except Exception as e:  # noqa: BLE001
             self.log.error("audio_loop_error", e)
-            await self.send({"type": "error", "message": f"audio loop crashed: {e!r}"})
+            self.running = False  # stop queueing mic audio nobody will read
+            await self.send({"type": "error", "message": f"audio loop crashed, press Start again: {e!r}"})
+            await self.set_state("idle")
 
     def _assistant_active(self) -> bool:
         r = self.response
@@ -364,8 +365,7 @@ class Session:
                 await self._open_user_turn(end_sample, active)
             return
 
-        await ut.stt.feed(frame)
-        ut.audio.append(frame)
+        await self._feed(ut, frame)
         if self.tracker.in_speech:
             ut.silence_ms = 0.0
             ut.smart_checked = False
@@ -446,8 +446,19 @@ class Session:
         await self.set_state("user_speaking")
         await self.send({"type": "user_turn_open", "turn": ut.n})
         for f in frames:
-            await ut.stt.feed(f)
-            ut.audio.append(f)
+            await self._feed(ut, f)
+
+    async def _feed(self, ut: UserTurn, frame: np.ndarray):
+        """STT errors (e.g. a dropped Deepgram socket) cost this turn's transcript, never turn-taking."""
+        ut.audio.append(frame)
+        if ut.feed_failed:
+            return
+        try:
+            await ut.stt.feed(frame)
+        except Exception as e:  # noqa: BLE001
+            ut.feed_failed = True
+            self.log.error("stt_feed_error", e, turn=ut.n)
+            await self.send({"type": "error", "message": f"Speech-to-text failed for this turn: {e!r}"})
 
     def _start_cleanup(self, coro, turn: int):
         prev = self.cleanup
@@ -507,8 +518,7 @@ class Session:
                 await asyncio.gather(self.cleanup, return_exceptions=True)
             if not text:
                 self.log.log("empty_turn", turn=ut.n)
-                if self.user_turn is None and not self._assistant_active():
-                    await self.set_state("listening")
+                await self._reply_if_waiting(ut, t_close, t_final)
                 return
             if self.messages and self.messages[-1]["role"] == "user":
                 self.messages[-1]["content"] += " " + text
@@ -524,10 +534,22 @@ class Session:
         except Exception as e:  # noqa: BLE001
             self.log.error("finish_turn_error", e, turn=ut.n)
             await self.send({"type": "error", "message": f"STT failed: {e!r}"})
+            await self._reply_if_waiting(ut, t_close, time.perf_counter())
+
+    async def _reply_if_waiting(self, ut: UserTurn, t_close: float, t_final: float):
+        """After a turn that added nothing (noise, STT error): an earlier turn may have deferred its
+        reply to this one, so answer the pending user message now if nothing else will."""
+        if self.user_turn is not None or self._assistant_active():
+            return
+        if self.messages and self.messages[-1]["role"] == "user":
+            await self._start_response(ut, t_close, t_final)
+        else:
             await self.set_state("listening")
 
     # ------------------------------------------------------------------ response path
     async def _start_response(self, ut: UserTurn, t_close: float, t_final: float):
+        if not self.running:
+            return
         if self.tts is None:
             await self.send({"type": "error", "message": "Text-to-speech engine not ready yet."})
             return
@@ -648,7 +670,7 @@ class Session:
                 segments=len(r.segments),
             )
             if r.samples_sent == 0:
-                await self._finalize_response(r, r.text.strip(), "no_audio")
+                await self._finalize_response(r, "", "no_audio")  # nothing was spoken: keep it out of history
             elif r.drained_early is not None:
                 await self._finalize_response(r, r.text.strip(), "completed", r.drained_early)
             else:
@@ -668,6 +690,7 @@ class Session:
         await asyncio.sleep(delay)
         if not r.finalized:
             self.log.log("drain_watchdog_fired", turn=r.n)
+            # the audio was sent and its playing time has passed; only the browser's ack went missing
             await self._finalize_response(r, r.text.strip(), "drain_timeout")
 
     async def _finalize_response(

@@ -20,7 +20,7 @@ from .session import Session, load_shared_models
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
-KEYS = {k: os.environ.get(k, "") for k in ("ANTHROPIC_API_KEY", "DEEPGRAM_API_KEY")}
+KEYS = {"DEEPGRAM_API_KEY": os.environ.get("DEEPGRAM_API_KEY", "")}  # the Anthropic SDK reads its own key
 
 
 @asynccontextmanager

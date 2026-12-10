@@ -3,7 +3,7 @@
 Replays one real request from a session log (default: the largest llm_request in the newest session
 that has one), with reasoning as recorded. Arms are interleaved round-robin in shuffled order, one
 call at a time (the key allows few concurrent connections). Every call is written to
-logs/probes/ttft_<stamp>.jsonl.
+$VST_PROBE_DIR/ttft_<stamp>.jsonl (default logs/probe).
 
   uv run python scripts/probe_ttft.py                       # Sonnet arms from the newest session
   uv run python scripts/probe_ttft.py --n 8 --haiku 6       # + Haiku cache on/off
@@ -13,6 +13,7 @@ logs/probes/ttft_<stamp>.jsonl.
 import argparse
 import asyncio
 import json
+import os
 import random
 import statistics
 import sys
@@ -110,7 +111,7 @@ async def main():
         for i in range(a.haiku):
             (rounds[i] if i < len(rounds) else rounds.append([]) or rounds[-1]).extend(h)
     client = anthropic.AsyncAnthropic(max_retries=0)
-    out_dir = ROOT / "logs" / "probes"
+    out_dir = Path(os.environ.get("VST_PROBE_DIR", ROOT / "logs" / "probe"))
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"ttft_{datetime.now():%Y%m%d-%H%M%S}.jsonl"
 

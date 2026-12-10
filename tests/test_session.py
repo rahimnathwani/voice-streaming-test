@@ -1,0 +1,209 @@
+"""Session state machine with fake STT, TTS, Claude and browser: no models, keys or network."""
+
+import asyncio
+import json
+import time
+
+import numpy as np
+
+from app.session import Session
+from app.stt import DeepgramSTT
+from app.tts import TTSStream
+
+SEG_SAMPLES = 24000  # every spoken segment is 1 s of audio
+CFG = {
+    "llm": {"model": "claude-haiku-5-5", "reasoning": "off"},
+    "stt": {"id": "fake"},
+    "tts": {"id": "fake"},
+}
+
+
+class FakeWS:
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send_text(self, text):
+        self.sent.append(json.loads(text))
+
+    async def send_bytes(self, data):
+        pass
+
+
+class FakeSTTTurn:
+    def __init__(self, text: str, gate: asyncio.Event | None = None):
+        self.text, self.gate = text, gate
+
+    async def feed(self, pcm):
+        pass
+
+    async def finish(self):
+        if self.gate:
+            await self.gate.wait()
+        return self.text
+
+    async def cancel(self):
+        pass
+
+
+class FakeTTSStream(TTSStream):
+    def push(self, idx, text):
+        self.out.put_nowait((idx, np.zeros(SEG_SAMPLES, np.float32)))
+
+    def end(self):
+        self.out.put_nowait(None)
+
+
+class FakeTTS:
+    def open(self, turn):
+        return FakeTTSStream(None, turn)
+
+    async def close(self):
+        pass
+
+
+class FakeClaude:
+    def __init__(self, reply: str):
+        self.reply, self.requests = reply, []
+
+    async def stream(self, params, on_thinking, on_text, marks):
+        self.requests.append(params)
+        marks["request"] = time.perf_counter()
+        for word in self.reply.split(" "):
+            marks.setdefault("first_text", time.perf_counter())
+            await on_text(word + " ")
+        marks["done"] = time.perf_counter()
+        return {
+            "request_id": "req_fake",
+            "stop_reason": "end_turn",
+            "usage": None,
+            "block_types": ["text"],
+            "message": {},
+        }
+
+
+def make_session(reply="First part here. Second part there.") -> Session:
+    s = Session(FakeWS(), {})
+    s.cfg, s.running = CFG, True
+    s.tts, s.claude = FakeTTS(), FakeClaude(reply)
+    return s
+
+
+def user_turn(s: Session, n: int, text: str, gate=None):
+    from app.session import UserTurn
+
+    return UserTurn(n=n, stt=FakeSTTTurn(text, gate), started_perf=time.perf_counter(), speech_start_sample=0)
+
+
+def run(coro, timeout=5.0):
+    """asyncio.run with a deadline, so a lifecycle bug fails the test instead of hanging it."""
+    asyncio.run(asyncio.wait_for(coro, timeout))
+
+
+async def wait_for(cond, timeout=2.0):
+    t0 = time.perf_counter()
+    while not cond():
+        assert time.perf_counter() - t0 < timeout, "timed out"
+        await asyncio.sleep(0.005)
+
+
+def test_reply_is_sent_when_the_follow_up_turn_is_only_noise():
+    async def go():
+        s = make_session()
+        first = user_turn(s, 1, "what's the weather")
+        s.user_turn = user_turn(s, 2, "")  # user (or a cough) already started another turn
+        await s._finish_user_turn(first, "smart_turn", time.perf_counter())
+        assert s.claude.requests == []  # deferred to the next turn
+        noise, s.user_turn = s.user_turn, None
+        await s._finish_user_turn(noise, "smart_turn", time.perf_counter())
+        await wait_for(lambda: s.claude.requests)
+        assert s.claude.requests[0]["messages"] == [{"role": "user", "content": "what's the weather"}]
+        await s.close()
+
+    run(go())
+
+
+def test_merged_follow_up_produces_one_reply_with_both_parts():
+    async def go():
+        s = make_session()
+        s.user_turn = user_turn(s, 2, "")
+        await s._finish_user_turn(user_turn(s, 1, "tell me"), "smart_turn", time.perf_counter())
+        follow, s.user_turn = s.user_turn, None
+        follow.stt.text = "about Paris"
+        await s._finish_user_turn(follow, "smart_turn", time.perf_counter())
+        await wait_for(lambda: s.claude.requests)
+        assert s.claude.requests[0]["messages"] == [{"role": "user", "content": "tell me about Paris"}]
+        await s.close()
+
+    run(go())
+
+
+def test_stop_while_transcribing_never_calls_claude():
+    async def go():
+        s = make_session()
+        s.user_turn = user_turn(s, 1, "hello", gate=asyncio.Event())
+        await s._close_user_turn("smart_turn")
+        await asyncio.sleep(0.01)
+        await s.stop()
+        assert not s.finishing and s.claude.requests == []
+        await s.close()
+
+    run(go())
+
+
+def test_barge_in_keeps_only_the_heard_words():
+    async def go():
+        s = make_session()
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        r = s.response
+        await wait_for(lambda: r.samples_sent == 2 * SEG_SAMPLES)
+        await s.on_client_event({"event": "playback_started", "turn": 1})
+        interrupt = asyncio.create_task(s._interrupt(r))
+        await wait_for(lambda: r.stopped_fut is not None)
+        # browser: 1.5 of the 2 seconds played when it stopped
+        await s.on_client_event({"event": "playback_stopped", "turn": 1, "played_samples": SEG_SAMPLES * 3 // 2})
+        await interrupt
+        assert s.messages[-1] == {"role": "assistant", "content": "First part here. Second part…"}
+        await s.close()
+
+    run(go())
+
+
+def test_completed_reply_goes_into_history_whole():
+    async def go():
+        s = make_session("Short answer.")
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        r = s.response
+        await wait_for(lambda: r.generation_done)
+        await s.on_client_event({"event": "playback_drained", "turn": 1, "played_samples": SEG_SAMPLES})
+        assert s.messages[-1] == {"role": "assistant", "content": "Short answer."}
+        assert any(m["type"] == "turn_metrics" and m["outcome"] == "completed" for m in s.ws.sent)
+        await s.close()
+
+    run(go())
+
+
+def test_deepgram_results_go_to_the_finishing_turn_until_its_finalize_reply():
+    async def go():
+        from app.eventlog import EventLog
+
+        eng = DeepgramSTT({"model": "nova-3"}, "key", EventLog("dgtest"))
+        partials: list[str] = []
+
+        async def on_partial(text):
+            partials.append(text)
+
+        first = eng.start_turn(on_partial)
+        first.finishing = True  # waiting for its Finalize reply...
+        second = eng.start_turn(on_partial)  # ...while the user already talks again
+
+        def result(text, **flags):
+            return {"is_final": True, "channel": {"alternatives": [{"transcript": text}]}, **flags}
+
+        await eng._on_results(result("end of first"))
+        await eng._on_results(result("first done", from_finalize=True))
+        await eng._on_results(result("start of second"))
+        assert first.finals == ["end of first", "first done"] and first.finalized.is_set()
+        assert second.finals == ["start of second"]
+        eng.log.close()
+
+    run(go())

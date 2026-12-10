@@ -12,11 +12,12 @@ uv run scripts/analyze.py --errors             # every error/warning event with 
 
 import argparse
 import json
+import os
 import statistics
 from collections import defaultdict
 from pathlib import Path
 
-LOG_DIR = Path(__file__).resolve().parent.parent / "logs" / "sessions"
+LOG_DIR = Path(os.environ.get("VST_LOG_DIR", Path(__file__).resolve().parent.parent / "logs" / "sessions"))
 METRICS = [
     "endpoint_ms",
     "stt_finalize_ms",

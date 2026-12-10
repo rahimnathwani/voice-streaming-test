@@ -72,11 +72,7 @@ class Claude:
         block_types = []
         async with cm as s:
             marks["headers"] = time.perf_counter()
-            request_id = None
-            try:
-                request_id = s.response.headers.get("request-id")
-            except Exception:  # noqa: BLE001
-                pass
+            request_id = s.request_id
             marks["request_id"] = request_id
             async for ev in s:
                 if ev.type == "message_start":
@@ -96,7 +92,7 @@ class Claude:
             final = await s.get_final_message()
         marks["done"] = time.perf_counter()
         return {
-            "fallback_used": use_fb,
+            "fallback_enabled": use_fb,
             "request_id": request_id,
             "block_types": block_types,
             "message": final.model_dump(mode="json"),

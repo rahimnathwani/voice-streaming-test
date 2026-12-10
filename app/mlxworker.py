@@ -9,6 +9,7 @@ CPU through onnxruntime and never queue here.
 import asyncio
 import os
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -35,6 +36,22 @@ def memory_mb() -> dict:
             ("mlx_peak_mb", mx.get_peak_memory),
         )
     }
+
+
+def load_exclusive(cache: dict, repo: str, load: Callable[[str], object]) -> tuple[object, bool]:
+    """Return (model, freshly_loaded) for repo, keeping at most one model in `cache`.
+
+    The previous model is dropped and MLX's buffer cache cleared before loading, so two large
+    models are never resident at once. Call on the MLX thread.
+    """
+    if repo in cache:
+        return cache[repo], False
+    cache.clear()
+    import mlx.core as mx
+
+    mx.clear_cache()
+    cache[repo] = load(repo)
+    return cache[repo], True
 
 
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx", initializer=_init_thread)
