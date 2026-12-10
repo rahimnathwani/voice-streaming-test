@@ -11,25 +11,24 @@ Conversation rules:
 
 import asyncio
 import json
-import os
-import resource
 import struct
 import time
 import uuid
-from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
 from fastapi import WebSocket
 
-from . import catalog, gcmon, mlxworker
+from . import catalog, gcmon, sysmon
 from .audio import MIC_SR, OUT_SR, from_pcm16, to_pcm16
 from .eventlog import EventLog, environment_info
 from .llm import DEFAULT_SYSTEM, Claude, build_params
+from .metrics import ms, turn_metrics
+from .micframes import Frame, MicFrames
 from .segmenter import Segmenter
 from .stt import STTEngine, STTTurn, make_stt
 from .tts import TTSEngine, TTSStream, make_tts
-from .turn import FRAME, FRAME_MS, SileroOnnx, SmartTurnOnnx, TurnParams, VadTracker
+from .turn import FRAME_MS, SileroOnnx, SmartTurnOnnx, TurnParams, VadTracker
 
 AUDIO_KIND_TTS = 1  # first byte of every binary frame sent to the browser
 # Talking over the last ~0.3 s of a finished reply (usually trailing silence) is not an interruption.
@@ -118,10 +117,7 @@ class Session:
         self.response: Response | None = None
         self.tracker = VadTracker(self.params)
         self.vad: SileroOnnx | None = None
-        self.ring: deque = deque(maxlen=64)  # (frame, arrival_perf, end_sample) ~2 s
-        self.vad_buf = np.zeros(0, np.float32)
-        self.vad_buf_start = 0  # mic sample index of vad_buf[0]
-        self.arrivals: deque = deque(maxlen=400)  # (end_sample, perf) per received mic message
+        self.mic = MicFrames()
         self.audio_task: asyncio.Task | None = None
         self.sysmon_task: asyncio.Task | None = None
         self.warned_no_stt = False
@@ -216,10 +212,9 @@ class Session:
         self.vad = SileroOnnx()
         self.tracker = VadTracker(self.params)
         self.audio_q = asyncio.Queue()  # drop audio that arrived while stopped
-        self.vad_buf = np.zeros(0, np.float32)
         self.running = True
         self.audio_task = asyncio.create_task(self._audio_loop())
-        self.sysmon_task = asyncio.create_task(self._sysmon())
+        self.sysmon_task = asyncio.create_task(sysmon.watch(self.log))
         self.log.log("listening_start")
         await self.set_state("listening")
 
@@ -264,52 +259,9 @@ class Session:
         start = self.log.mic_samples  # index of this packet's first sample in mic.wav
         pcm16 = np.frombuffer(data, dtype="<i2")
         self.log.mic_write(pcm16)
-        self.arrivals.append((self.log.mic_samples, time.perf_counter()))
+        self.mic.arrived(self.log.mic_samples)
         if self.running:
             self.audio_q.put_nowait((start, from_pcm16(data)))
-
-    async def _sysmon(self, every_s: float = 5.0):
-        """Machine-level context for stalls: this process's major page faults (memory swapped or
-        compressed away and paged back in stalls every thread), system swap-ins, load average."""
-
-        async def vm():
-            try:
-                p = await asyncio.create_subprocess_exec("vm_stat", stdout=asyncio.subprocess.PIPE)
-                out = (await p.communicate())[0].decode()
-                vals = {
-                    ln.split(":")[0].strip(): int(ln.split(":")[1].strip().rstrip("."))
-                    for ln in out.splitlines()[1:]
-                    if ":" in ln
-                }
-                return vals.get("Swapins", 0), vals.get("Pages stored in compressor", 0)
-            except Exception:  # noqa: BLE001
-                return None, None
-
-        prev_flt = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
-        prev_swapins, _ = await vm()
-        try:
-            while True:
-                await asyncio.sleep(every_s)
-                ru = resource.getrusage(resource.RUSAGE_SELF)
-                swapins, compressed = await vm()
-                self.log.log(
-                    "sys_mem",
-                    majflt=ru.ru_majflt - prev_flt,
-                    swapins=None if swapins is None or prev_swapins is None else swapins - prev_swapins,
-                    compressed_mb=compressed and round(compressed * 16384 / 2**20),
-                    load1=round(os.getloadavg()[0], 2),
-                    maxrss_mb=round(ru.ru_maxrss / 2**20),
-                    **mlxworker.memory_mb(),
-                )
-                prev_flt, prev_swapins = ru.ru_majflt, swapins
-        except asyncio.CancelledError:
-            pass
-
-    def _arrival_perf(self, sample: int) -> float:
-        for end, perf in reversed(self.arrivals):
-            if end <= sample:
-                return perf
-        return self.arrivals[0][1] if self.arrivals else time.perf_counter()
 
     async def _audio_loop(self):
         try:
@@ -317,26 +269,15 @@ class Session:
                 chunks = [await self.audio_q.get()]
                 while not self.audio_q.empty():
                     chunks.append(self.audio_q.get_nowait())
-                for start, pcm in chunks:
-                    if start != self.vad_buf_start + len(self.vad_buf):
-                        # first packet after (re)start: anchor frame positions to mic.wav
-                        self.vad_buf, self.vad_buf_start = np.zeros(0, np.float32), start
-                    self.vad_buf = np.concatenate([self.vad_buf, pcm])
-                n = len(self.vad_buf) // FRAME
-                if n == 0:
+                frames = [f for start, pcm in chunks for f in self.mic.push(start, pcm)]
+                if not frames:
                     continue
-                frames = [self.vad_buf[i * FRAME : (i + 1) * FRAME] for i in range(n)]
-                start_sample = self.vad_buf_start
-                self.vad_buf = self.vad_buf[n * FRAME :]
-                self.vad_buf_start += n * FRAME
-
                 # backlog = how far behind real time the turn-taking path is running
-                lag_ms = (time.perf_counter() - self._arrival_perf(start_sample + n * FRAME)) * 1000
+                lag_ms = (time.perf_counter() - frames[-1].arrival) * 1000
                 if lag_ms > 100:
-                    self.log.log("vad_lag", lag_ms=round(lag_ms), frames=n)
-                for i, f in enumerate(frames):
-                    end_sample = start_sample + (i + 1) * FRAME
-                    await self._on_frame(f, self.vad.prob(f), end_sample)
+                    self.log.log("vad_lag", lag_ms=round(lag_ms), frames=len(frames))
+                for f in frames:
+                    await self._on_frame(f, self.vad.prob(f.samples))
         except asyncio.CancelledError:
             pass
         except Exception as e:  # noqa: BLE001
@@ -349,9 +290,7 @@ class Session:
         r = self.response
         return r is not None and not r.finalized and not r.stopping
 
-    async def _on_frame(self, frame: np.ndarray, prob: float, end_sample: int):
-        arrival = self._arrival_perf(end_sample)
-        self.ring.append((frame, arrival, end_sample))
+    async def _on_frame(self, f: Frame, prob: float):
         active = self._assistant_active() and self.user_turn is None
         was_speech = self.tracker.in_speech
         self.tracker.push(prob, strict=active)
@@ -362,15 +301,15 @@ class Session:
         if ut is None:
             need = self.params.barge_in_ms if active else self.params.min_speech_ms
             if self.tracker.speech_run_ms >= need:
-                await self._open_user_turn(end_sample, active)
+                await self._open_user_turn(f.end_sample, active)
             return
 
-        await self._feed(ut, frame)
+        await self._feed(ut, f.samples)
         if self.tracker.in_speech:
             ut.silence_ms = 0.0
             ut.smart_checked = False
-            ut.last_voiced_perf = arrival
-            ut.last_voiced_sample = end_sample
+            ut.last_voiced_perf = f.arrival
+            ut.last_voiced_sample = f.end_sample
             return
         ut.silence_ms += FRAME_MS
         if ut.silence_ms >= self.params.pause_ms and not ut.smart_checked:
@@ -408,7 +347,7 @@ class Session:
         speech_run = self.tracker.speech_run_ms
         onset_sample = end_sample - int(speech_run / 1000 * MIC_SR)
         pre = int(self.params.preroll_ms / 1000 * MIC_SR)
-        frames = [f for f, _, es in self.ring if es > onset_sample - pre]
+        frames = self.mic.recent(onset_sample - pre)
         ut = UserTurn(
             n=self.turn_n,
             stt=None,
@@ -622,10 +561,10 @@ class Session:
                     text=r.text,
                     thinking=r.thinking,
                     message=res["message"],
-                    ttft_ms=_ms(r.marks, "request", "first_text"),
-                    first_thinking_ms=_ms(r.marks, "request", "first_thinking"),
-                    headers_ms=_ms(r.marks, "request", "headers"),
-                    total_ms=_ms(r.marks, "request", "done"),
+                    ttft_ms=ms(r.marks, "request", "first_text"),
+                    first_thinking_ms=ms(r.marks, "request", "first_thinking"),
+                    headers_ms=ms(r.marks, "request", "headers"),
+                    total_ms=ms(r.marks, "request", "done"),
                 )
                 await self.send(
                     {"type": "llm_done", "turn": r.n, "stop_reason": res["stop_reason"], "usage": res["usage"]}
@@ -634,7 +573,7 @@ class Session:
                     await self.send({"type": "error", "message": "Claude declined this request (stop_reason=refusal)."})
             except asyncio.CancelledError:
                 self.log.log(
-                    "llm_cancelled", turn=r.n, text_so_far=r.text, ms_since_request=_ms(r.marks, "request", None)
+                    "llm_cancelled", turn=r.n, text_so_far=r.text, ms_since_request=ms(r.marks, "request", None)
                 )
                 raise
             except Exception as e:  # noqa: BLE001
@@ -704,22 +643,7 @@ class Session:
         if assistant_text and self.messages and self.messages[-1]["role"] == "user":
             self.messages.append({"role": "assistant", "content": assistant_text})
         wav = self.log.save_wav(f"turn_{r.n:03d}_tts.wav", np.concatenate(r.audio) if r.audio else None, OUT_SR)
-        m = r.marks
-        metrics = {
-            "endpoint_ms": _ms(m, "last_voiced", "turn_close"),
-            "stt_finalize_ms": _ms(m, "turn_close", "stt_final"),
-            "llm_ttft_ms": _ms(m, "request", "first_text"),
-            "llm_first_thinking_ms": _ms(m, "request", "first_thinking"),
-            "first_segment_ms": _ms(m, "first_text", "first_segment"),
-            "tts_first_audio_ms": _ms(m, "first_segment", "first_audio"),
-            "playback_start_lag_ms": _ms(m, "first_audio", "playback_started"),
-            "voice_to_voice_ms": _ms(m, "last_voiced", "playback_started"),
-            "speech_end_to_first_audio_ms": _ms(m, "last_voiced", "first_audio"),
-            "llm_total_ms": _ms(m, "request", "done"),
-            "reply_audio_ms": round(r.samples_sent / OUT_SR * 1000),
-            "underruns": len(r.underruns),
-            "underrun_ms": round(sum(u.get("gap_ms") or 0 for u in r.underruns)),
-        }
+        metrics = turn_metrics(r.marks, r.samples_sent, r.underruns)
         cfg = self.cfg or {}
         self.log.log(
             "turn_summary",
@@ -834,13 +758,6 @@ class Session:
                 await self._finalize_response(r, r.text.strip(), "completed", played)
             else:
                 r.drained_early = played
-
-
-def _ms(marks: dict, a: str, b: str | None):
-    if a not in marks or (b is not None and b not in marks):
-        return None
-    end = marks[b] if b is not None else time.perf_counter()
-    return round((end - marks[a]) * 1000)
 
 
 def heard_text(

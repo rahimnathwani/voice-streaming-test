@@ -39,7 +39,8 @@ graph TB
 | Module | Role |
 |---|---|
 | `app/server.py` | FastAPI: static page, `/api/catalog`, one WebSocket per browser tab |
-| `app/session.py` | the conversation state machine: user turns, replies, barge-in, metrics |
+| `app/session.py` | the conversation state machine: user turns, replies, barge-in |
+| `app/micframes.py`, `app/metrics.py`, `app/sysmon.py` | mic packets to VAD frames, per-turn latency metrics, memory and load sampling |
 | `app/turn.py` | Silero VAD and Smart Turn through onnxruntime, and the turn-taking parameters |
 | `app/stt.py`, `app/tts.py` | engines behind small `STTEngine`/`TTSEngine` protocols, Deepgram or local MLX |
 | `app/llm.py` | request shape per model and reasoning level, streaming with timing marks |
