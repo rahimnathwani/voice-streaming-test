@@ -91,7 +91,7 @@ def make_session(reply="First part here. Second part there.") -> Session:
 def user_turn(s: Session, n: int, text: str, gate=None):
     from app.session import UserTurn
 
-    return UserTurn(n=n, stt=FakeSTTTurn(text, gate), started_perf=time.perf_counter(), speech_start_sample=0)
+    return UserTurn(n=n, stt=FakeSTTTurn(text, gate), started_perf=time.perf_counter(), stt_cfg=CFG["stt"])
 
 
 def run(coro, timeout=5.0):
@@ -359,5 +359,64 @@ def test_deepgram_tts_socket_closing_fails_only_replies_that_used_it():
         for r in (reply, other):
             await r.cancel()
         eng.log.close()
+
+    run(go())
+
+
+class ScriptedSTT:
+    """Each turn's transcript comes from a list, in order."""
+
+    def __init__(self, texts):
+        self.texts = list(texts)
+
+    def start_turn(self, on_partial):
+        return FakeSTTTurn(self.texts.pop(0))
+
+
+def test_turn_taking_from_vad_frames_through_resume_and_barge_in(monkeypatch):
+    """Drives _on_frame with scripted speech probabilities, as the audio loop does."""
+    from app import session as session_mod
+    from app.micframes import Frame
+    from app.turn import FRAME
+
+    class AlwaysDone:
+        def predict(self, audio):
+            return 1.0  # Smart Turn: every pause ends the turn
+
+    monkeypatch.setattr(session_mod, "_SMART", AlwaysDone())
+
+    async def go():
+        s = make_session("One. Two.")
+        s.stt = ScriptedSTT(["what's the", "weather", "stop"])
+        sample = 0
+
+        async def frames(prob, ms):
+            nonlocal sample
+            for _ in range(ms // 32):
+                sample += FRAME
+                await s._on_frame(Frame(np.zeros(FRAME, np.float32), sample, time.perf_counter()), prob)
+
+        await frames(0.9, 320)  # speech opens turn 1
+        assert s.user_turn is not None and s.user_turn.n == 1
+        await frames(0.0, 256)  # pause >= pause_ms: Smart Turn ends it, reply starts
+        await wait_for(lambda: s.response is not None)
+        assert s.messages == [{"role": "user", "content": "what's the"}]
+
+        # speech before any reply audio played: resumes the same user message
+        await frames(0.9, 320)
+        await frames(0.0, 256)
+        await wait_for(lambda: s.messages[-1]["content"] == "what's the weather" and s.response is not None)
+        r = s.response
+        await wait_for(lambda: r.samples_sent == 2 * SEG_SAMPLES)
+
+        # once the reply is audible, speech interrupts it
+        await s.on_client_event({"event": "playback_started", "turn": r.n})
+        await frames(0.9, 320)
+        await wait_for(lambda: r.stopped_fut is not None)
+        await s.on_client_event({"event": "playback_stopped", "turn": r.n, "played_samples": SEG_SAMPLES})
+        await wait_for(lambda: r.finalized)
+        assert s.messages[1:] == [{"role": "assistant", "content": "One.…"}]
+        assert len(s.claude.requests) == 2  # the first, resumed-over reply was cancelled before audio
+        await s.close()
 
     run(go())

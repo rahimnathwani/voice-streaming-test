@@ -32,6 +32,17 @@ def test_frames_carry_the_arrival_time_of_their_packet():
     assert [f.arrival for f in frames] == [10.0, 11.0]
 
 
+def test_a_frame_arrives_with_the_packet_that_completes_it():
+    # 320-sample packets (what the browser sends) against 512-sample frames
+    mic = MicFrames()
+    frames = []
+    for i in range(4):
+        mic.arrived((i + 1) * 320, perf=float(i))
+        frames += mic.push(i * 320, packet(320))
+    # frame 1 ends at 512, inside packet 1 (320..640); frame 2 ends at 1024, inside packet 3 (960..1280)
+    assert [(f.end_sample, f.arrival) for f in frames] == [(512, 1.0), (1024, 3.0)]
+
+
 def test_recent_returns_preroll_after_a_sample():
     mic = MicFrames(history=3)
     for i in range(5):

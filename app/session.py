@@ -62,7 +62,7 @@ class UserTurn:
     n: int
     stt: STTTurn | None
     started_perf: float
-    speech_start_sample: int
+    stt_cfg: dict  # the STT config this turn was transcribed with
     audio: list = field(default_factory=list)
     silence_ms: float = 0.0
     smart_checked: bool = False
@@ -78,7 +78,7 @@ class UserTurn:
 @dataclass
 class Response:
     n: int
-    user_text: str
+    cfg: dict  # the config this reply was generated with (the live one may change meanwhile)
     marks: dict = field(default_factory=dict)  # perf_counter timestamps
     task: asyncio.Task | None = None
     tts_stream: TTSStream | None = None
@@ -263,8 +263,8 @@ class Session:
             if eng:
                 try:
                     await eng.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001 - one engine failing to close must not stop the other
+                    self.log.error("engine_close_error", e)
         self.log.log("session_end")
         await asyncio.to_thread(self.log.close)
 
@@ -292,8 +292,6 @@ class Session:
                     self.log.log("vad_lag", lag_ms=round(lag_ms), frames=len(frames))
                 for f in frames:
                     await self._on_frame(f, self.vad.prob(f.samples))
-        except asyncio.CancelledError:
-            pass
         except Exception as e:  # noqa: BLE001
             self.log.error("audio_loop_error", e)
             self.running = False  # stop queueing mic audio nobody will read
@@ -369,7 +367,7 @@ class Session:
             n=self.turn_n,
             stt=None,
             started_perf=time.perf_counter(),
-            speech_start_sample=onset_sample,
+            stt_cfg=self.cfg["stt"],
             last_voiced_perf=time.perf_counter(),
             last_voiced_sample=end_sample,
             preroll_overlaps_previous=onset_sample - pre < self.prev_turn_last_voiced,
@@ -398,7 +396,7 @@ class Session:
             preroll_frames=len(frames),
             interrupted_assistant=assistant_active and r is not None and r.audible,
             resumed=assistant_active and r is not None and not r.audible,
-            stt=self.cfg["stt"] if self.cfg else None,
+            stt=ut.stt_cfg,
         )
         await self.set_state("user_speaking")
         await self.send({"type": "user_turn_open", "turn": ut.n})
@@ -451,53 +449,51 @@ class Session:
         task.add_done_callback(self.finishing.discard)
 
     async def _finish_user_turn(self, ut: UserTurn, reason: str, t_close: float):
+        await self.set_state("transcribing")
         try:
-            await self.set_state("transcribing")
             text = (await ut.stt.finish()).strip()
-            t_final = time.perf_counter()
-            audio = np.concatenate(ut.audio) if ut.audio else np.zeros(0, np.float32)
-            wav = self.log.save_wav(f"turn_{ut.n:03d}_user.wav", audio, MIC_SR)
-            self.log.log(
-                "stt_final",
-                turn=ut.n,
-                text=text,
-                engine=self.cfg["stt"]["id"],
-                finalize_ms=round((t_final - t_close) * 1000),
-                audio_ms=round(len(audio) / MIC_SR * 1000),
-                first_partial_ms=ut.first_partial_perf and round((ut.first_partial_perf - ut.started_perf) * 1000),
-                partials=ut.partials,
-                wav=wav,
-            )
-            await self.send(
-                {"type": "stt_final", "turn": ut.n, "text": text, "finalize_ms": round((t_final - t_close) * 1000)}
-            )
-            if self.cleanup is not None:
-                # the interrupted reply's heard text must land in history before this user message
-                await asyncio.gather(self.cleanup, return_exceptions=True)
-            if not text:
-                self.log.log("empty_turn", turn=ut.n)
-                await self._reply_if_waiting(ut, t_close, t_final)
-                return
-            if self.messages and self.messages[-1]["role"] == "user":
-                prev = self.messages[-1]["content"]
-                # only pre-roll that re-sent the previous turn's last words can repeat them
-                joined = join_transcripts(prev, text) if ut.preroll_overlaps_previous else f"{prev} {text}"
-                self.messages[-1]["content"] = joined
-                merged = True
-            else:
-                self.messages.append({"role": "user", "content": text})
-                merged = False
-            self.log.log("user_message", turn=ut.n, merged_into_previous=merged, content=self.messages[-1]["content"])
-            if self.user_turn is not None:
-                # user already speaking again: their next turn will merge and trigger the reply
-                return
-            await self._start_response(ut, t_close, t_final)
-        except Exception as e:  # noqa: BLE001
-            self.log.error("finish_turn_error", e, turn=ut.n)
-            await self.send({"type": "error", "message": f"STT failed: {e!r}"})
-            if self.cleanup is not None:  # as above: the interrupted reply lands in history first
-                await asyncio.gather(self.cleanup, return_exceptions=True)
-            await self._reply_if_waiting(ut, t_close, time.perf_counter())
+        except Exception as e:  # noqa: BLE001 - any engine failure costs this turn's words, nothing else
+            self.log.error("stt_finish_error", e, turn=ut.n)
+            await self.send({"type": "error", "message": f"Speech-to-text failed: {e!r}"})
+            text = ""
+        t_final = time.perf_counter()
+        audio = np.concatenate(ut.audio) if ut.audio else np.zeros(0, np.float32)
+        wav = self.log.save_wav(f"turn_{ut.n:03d}_user.wav", audio, MIC_SR)
+        self.log.log(
+            "stt_final",
+            turn=ut.n,
+            text=text,
+            engine=ut.stt_cfg["id"],
+            finalize_ms=round((t_final - t_close) * 1000),
+            audio_ms=round(len(audio) / MIC_SR * 1000),
+            first_partial_ms=ut.first_partial_perf and round((ut.first_partial_perf - ut.started_perf) * 1000),
+            partials=ut.partials,
+            wav=wav,
+        )
+        await self.send(
+            {"type": "stt_final", "turn": ut.n, "text": text, "finalize_ms": round((t_final - t_close) * 1000)}
+        )
+        if self.cleanup is not None:
+            # the interrupted reply's heard text must land in history before this user message
+            await asyncio.gather(self.cleanup, return_exceptions=True)
+        if not text:
+            self.log.log("empty_turn", turn=ut.n)
+            await self._reply_if_waiting(ut, t_close, t_final)
+            return
+        if self.messages and self.messages[-1]["role"] == "user":
+            prev = self.messages[-1]["content"]
+            # only pre-roll that re-sent the previous turn's last words can repeat them
+            joined = join_transcripts(prev, text) if ut.preroll_overlaps_previous else f"{prev} {text}"
+            self.messages[-1]["content"] = joined
+            merged = True
+        else:
+            self.messages.append({"role": "user", "content": text})
+            merged = False
+        self.log.log("user_message", turn=ut.n, merged_into_previous=merged, content=self.messages[-1]["content"])
+        if self.user_turn is not None:
+            # user already speaking again: their next turn will merge and trigger the reply
+            return
+        await self._start_response(ut, t_close, t_final)
 
     async def _reply_if_waiting(self, ut: UserTurn, t_close: float, t_final: float):
         """After a turn that added nothing (noise, STT error): an earlier turn may have deferred its
@@ -514,7 +510,10 @@ class Session:
         if not self.running:
             return
         if self.tts is None:
+            # the user message stays in history; the next turn merges into it and gets the reply
             await self.send({"type": "error", "message": "Text-to-speech engine not ready yet."})
+            if self.user_turn is None:
+                await self.set_state("listening")
             return
         await self._cancel_response("superseded")
         if not self.messages or self.messages[-1]["role"] != "user":
@@ -522,25 +521,25 @@ class Session:
             if self.user_turn is None:
                 await self.set_state("listening")
             return
-        r = Response(n=ut.n, user_text=self.messages[-1]["content"])
+        r = Response(n=ut.n, cfg=self.cfg)
         r.marks.update({"last_voiced": ut.last_voiced_perf, "turn_close": t_close, "stt_final": t_final})
         self.response = r
         r.task = asyncio.create_task(self._run_response(r))
 
     async def _run_response(self, r: Response):
-        llm_cfg = self.cfg["llm"]
+        llm_cfg = r.cfg["llm"]
         params = build_params(
             llm_cfg["model"],
             llm_cfg["reasoning"],
             bool(llm_cfg.get("show_thinking")),
-            self.cfg.get("system_prompt") or DEFAULT_SYSTEM,
+            r.cfg.get("system_prompt") or DEFAULT_SYSTEM,
             [dict(m) for m in self.messages],
         )
         self.log.log(
             "llm_request",
             turn=r.n,
             params=params,
-            tts=self.cfg["tts"],
+            tts=r.cfg["tts"],
             show_thinking=bool(llm_cfg.get("show_thinking")),
         )
         await self.set_state("thinking")
@@ -670,8 +669,7 @@ class Session:
     async def _finish_played(self, r: Response, outcome: str, played: int | None = None):
         """Finalize a reply whose audio played to the end."""
         if r.tts_failed:
-            heard = heard_text(r.segments, r.seg_start, r.samples_sent, None)
-            await self._finalize_response(r, heard + "…" if heard else "", "tts_error", played)
+            await self._finalize_response(r, _heard(r, None)[0], "tts_error", played)
         else:
             await self._finalize_response(r, r.text.strip(), outcome, played)
 
@@ -687,7 +685,7 @@ class Session:
             self.messages.append({"role": "assistant", "content": assistant_text})
         wav = self.log.save_wav(f"turn_{r.n:03d}_tts.wav", np.concatenate(r.audio) if r.audio else None, OUT_SR)
         metrics = turn_metrics(r.marks, r.samples_sent, r.underruns)
-        cfg = self.cfg or {}
+        cfg = r.cfg
         self.log.log(
             "turn_summary",
             turn=r.n,
@@ -738,12 +736,7 @@ class Session:
             # e.g. Stop while the reply plays: the browser's audio is torn down and won't report
             # how much it played, so estimate it from when playback started
             played = min(r.samples_sent, int((time.perf_counter() - r.marks["playback_started"]) * OUT_SR))
-            if not r.tts_failed and r.generation_done and played >= r.samples_sent - int(FULLY_HEARD_TAIL_S * OUT_SR):
-                heard = r.text.strip()
-            else:
-                heard = heard_text(r.segments, r.seg_start, r.samples_sent, played)
-                heard = heard + "…" if heard else ""
-            await self._finalize_response(r, heard, reason, played)
+            await self._finalize_response(r, _heard(r, played)[0], reason, played)
         if not r.finalized:
             r.finalized = True
             await self.send({"type": "turn_metrics", "turn": r.n, "outcome": reason, "metrics": {}, "heard_text": None})
@@ -751,7 +744,6 @@ class Session:
     async def _interrupt(self, r: Response):
         """Barge-in after reply audio started: stop everything, keep only what was heard."""
         t0 = time.perf_counter()
-        generation_done = r.generation_done
         loop = asyncio.get_running_loop()
         r.stopped_fut = loop.create_future()
         if r.task and not r.task.done():
@@ -764,14 +756,7 @@ class Session:
             self.log.log("interrupt_no_ack", turn=r.n)
         if r.task:
             await asyncio.gather(r.task, return_exceptions=True)
-        # speaking over the last ~0.3 s (usually trailing silence) of a finished reply isn't an interruption
-        fully_heard = (
-            not r.tts_failed
-            and generation_done
-            and played is not None
-            and played >= r.samples_sent - int(FULLY_HEARD_TAIL_S * OUT_SR)
-        )
-        heard = r.text.strip() if fully_heard else heard_text(r.segments, r.seg_start, r.samples_sent, played)
+        heard, fully_heard = _heard(r, played)
         self.log.log(
             "barge_in",
             turn=r.n,
@@ -783,10 +768,7 @@ class Session:
             full_text=r.text,
             ack_ms=round((time.perf_counter() - t0) * 1000),
         )
-        if fully_heard:
-            await self._finalize_response(r, heard, "completed", played)
-        else:
-            await self._finalize_response(r, (heard + "…") if heard else "", "interrupted", played)
+        await self._finalize_response(r, heard, "completed" if fully_heard else "interrupted", played)
 
     # ------------------------------------------------------------------ client events
     async def on_client_event(self, msg: dict):
@@ -815,6 +797,19 @@ class Session:
                 await self._finish_played(r, "completed", played)
             else:
                 r.drained_early = played
+
+
+def _heard(r: Response, played: int | None) -> tuple[str, bool]:
+    """(history text, fully heard) for a reply whose playback stopped after `played` samples.
+
+    Talking over the last ~0.3 s of a finished reply (usually trailing silence) counts as having
+    heard it all. Otherwise history keeps the heard words plus '…'.
+    """
+    tail = int(FULLY_HEARD_TAIL_S * OUT_SR)
+    if not r.tts_failed and r.generation_done and played is not None and played >= r.samples_sent - tail:
+        return r.text.strip(), True
+    words = heard_text(r.segments, r.seg_start, r.samples_sent, played)
+    return (words + "…" if words else ""), False
 
 
 def heard_text(

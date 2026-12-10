@@ -46,12 +46,12 @@ class MicFrames:
         self.history.extend(frames)
         return frames
 
-    def arrival(self, sample: int) -> float:
-        """When mic.wav sample `sample` (or the packet holding it) arrived."""
-        for end, perf in reversed(self.arrivals):
-            if end <= sample:
+    def arrival(self, end_sample: int) -> float:
+        """When the packet holding the sample just before `end_sample` arrived."""
+        for end, perf in self.arrivals:
+            if end >= end_sample:
                 return perf
-        return self.arrivals[0][1] if self.arrivals else time.perf_counter()
+        return self.arrivals[-1][1] if self.arrivals else time.perf_counter()
 
     def recent(self, since_sample: int) -> list[np.ndarray]:
         """Remembered frames that end after `since_sample`, oldest first (pre-roll for STT)."""

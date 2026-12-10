@@ -39,9 +39,10 @@ def _load_mlx_stt(spec: dict):
 
 
 class STTTurn(Protocol):
-    """One user utterance. Partials go to the on_partial callback given to start_turn."""
+    """One user utterance. Partials go to the on_partial callback given to start_turn.
 
-    text: str
+    feed() must return at once: it runs on the mic/VAD path, which must never wait on STT.
+    """
 
     async def feed(self, pcm: np.ndarray) -> None: ...
     async def finish(self) -> str: ...  # final transcript
@@ -61,6 +62,9 @@ class DeepgramSTT:
     Deepgram answers in audio order, so results belong to the oldest turn still open: a turn
     that is finishing keeps receiving results until its Finalize reply arrives, even if the
     user has already started the next turn.
+
+    Audio and Finalize messages go through a queue and a sender task, so a slow (re)connect
+    delays the transcript, never the caller.
     """
 
     def __init__(self, spec: dict, api_key: str, log: EventLog):
@@ -72,6 +76,8 @@ class DeepgramSTT:
         self.last_send = 0.0
         self.closed = False
         self._connect_lock = asyncio.Lock()
+        self.outq: asyncio.Queue[bytes | str] = asyncio.Queue()  # PCM bytes or JSON control messages
+        self.sender: asyncio.Task | None = None
 
     def url(self) -> str:
         q = {
@@ -90,6 +96,17 @@ class DeepgramSTT:
 
     async def load(self):
         await self.ensure_connected()
+        self.sender = asyncio.create_task(self._send_loop())
+
+    async def _send_loop(self):
+        while True:
+            item = await self.outq.get()
+            try:
+                await self.ensure_connected()
+                await self.ws.send(item)
+                self.last_send = time.perf_counter()
+            except Exception as e:  # noqa: BLE001 - drop this item, retry the connection on the next
+                self.log.error("stt_send_error", e, provider="deepgram", queued=self.outq.qsize())
 
     async def ensure_connected(self):
         async with self._connect_lock:
@@ -121,7 +138,8 @@ class DeepgramSTT:
             reason = getattr(ws, "close_reason", None)
             self.log.log("stt_ws_end", provider="deepgram", close_code=code, close_reason=reason)
             for t in self.turns:
-                t.finalized.set()
+                if t.finishing:  # its Finalize reply can't come on this socket any more
+                    t.finalized.set()
 
     async def _on_results(self, msg: dict):
         alt = (msg.get("channel") or {}).get("alternatives") or [{}]
@@ -152,10 +170,8 @@ class DeepgramSTT:
                 except Exception as e:  # noqa: BLE001
                     self.log.error("stt_keepalive_error", e)
 
-    async def send_audio(self, pcm: np.ndarray):
-        await self.ensure_connected()
-        await self.ws.send(to_pcm16(pcm))
-        self.last_send = time.perf_counter()
+    def send(self, item: bytes | str):
+        self.outq.put_nowait(item)
 
     def start_turn(self, on_partial: PartialCb) -> "DeepgramTurn":
         turn = DeepgramTurn(self, on_partial)
@@ -168,7 +184,7 @@ class DeepgramSTT:
 
     async def close(self):
         self.closed = True
-        for t in (self.keepalive, self.reader):
+        for t in (self.keepalive, self.reader, self.sender):
             if t:
                 t.cancel()
         if self.ws is not None:
@@ -189,7 +205,7 @@ class DeepgramTurn:
         self.text = ""
 
     async def feed(self, pcm):
-        await self.eng.send_audio(pcm)
+        self.eng.send(to_pcm16(pcm))
 
     async def on_result(self, msg: dict, transcript: str):
         if msg.get("is_final"):
@@ -207,8 +223,8 @@ class DeepgramTurn:
 
     async def finish(self) -> str:
         self.finishing = True
+        self.eng.send(json.dumps({"type": "Finalize"}))  # queued behind this turn's audio
         try:
-            await self.eng.ws.send(json.dumps({"type": "Finalize"}))
             await asyncio.wait_for(self.finalized.wait(), timeout=2.5)
         except TimeoutError:
             self.eng.log.log("stt_finalize_timeout", provider="deepgram")
