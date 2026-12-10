@@ -109,6 +109,11 @@ class DeepgramSTT:
                 continue  # the turn already ended (finished, cancelled or failed): its audio is stale
             try:
                 await self.ensure_connected()
+                if isinstance(item, str) and turn.ws is not self.ws:
+                    # reconnected after this turn's last audio: this socket has nothing of it to
+                    # finalize, and its audio on the old socket is gone
+                    turn.finalized.set()
+                    continue
                 if isinstance(item, bytes) and turn.ws is not self.ws:
                     turn.ws, turn.stream_start = self.ws, self.stream_samples / MIC_SR
                 await self.ws.send(item)

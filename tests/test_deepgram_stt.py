@@ -165,3 +165,49 @@ def test_a_finalize_reply_that_never_comes_costs_only_its_own_turn(monkeypatch):
         await eng.close()
 
     run(go())
+
+
+def test_a_turn_spanning_a_reconnect_is_routed_on_the_new_socket():
+    async def go():
+        old, new = FakeSocket(), FakeSocket()
+        eng = engine(old)
+        t = eng.start_turn(noop)
+        await t.feed(SECOND)  # 0-1 s on the old socket
+        await asyncio.sleep(0.01)
+        old.state.name = "CLOSED"
+
+        async def reconnect():  # what ensure_connected does with a fresh socket
+            if eng.ws is old:
+                eng.ws, eng.stream_samples = new, 0
+
+        eng.ensure_connected = reconnect
+        await t.feed(SECOND)  # 0-1 s on the new socket
+        fin = asyncio.create_task(t.finish())
+        await asyncio.sleep(0.01)
+        await eng._on_results(result("stale", 0.0, 1.0), old)  # the old socket: dropped
+        await eng._on_results(result("fresh", 0.0, 1.0, from_finalize=True), new)
+        assert await fin == "fresh"
+        await eng.close()
+
+    run(go())
+
+
+def test_finalize_after_a_reconnect_with_no_audio_on_the_new_socket_returns_at_once():
+    async def go():
+        old, new = FakeSocket(), FakeSocket()
+        eng = engine(old)
+        t = eng.start_turn(noop)
+        await t.feed(SECOND)
+        await asyncio.sleep(0.01)
+        await eng._on_results(result("kept", 0.0, 0.5), old)
+        old.state.name = "CLOSED"
+
+        async def reconnect():
+            eng.ws, eng.stream_samples = new, 0
+
+        eng.ensure_connected = reconnect
+        assert await asyncio.wait_for(t.finish(), 0.5) == "kept"  # no 2.5 s wait
+        assert new.sent == []
+        await eng.close()
+
+    run(go())
