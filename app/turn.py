@@ -57,7 +57,7 @@ class SmartTurnOnnx:
 
     Input: the user's turn audio so far; the last 8 s are used, left-padded with silence
     (right-padding makes incomplete sentences look finished). Output: P(turn is complete).
-    Called through a dedicated thread so it never blocks the event loop or the MLX thread.
+    Called via asyncio.to_thread so it never blocks the event loop or the MLX thread.
     """
 
     REPO, FILE = "pipecat-ai/smart-turn-v3", "smart-turn-v3.2-cpu.onnx"

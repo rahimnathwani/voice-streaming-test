@@ -178,7 +178,7 @@ TTS_ENGINES = [
         "id": "deepgram-aura-2",
         "label": "Deepgram Aura-2 (cloud)",
         "kind": "deepgram",
-        "method": "Native streaming: text clauses pushed over WebSocket, audio chunks streamed back",
+        "method": "Native streaming: first clause, then whole sentences, pushed over WebSocket; audio streamed back",
         "voices": DEEPGRAM_VOICES,
         "options": {},
     },
@@ -187,7 +187,7 @@ TTS_ENGINES = [
         "label": "Kokoro 82M (local, MLX)",
         "kind": "kokoro",
         "repo": "mlx-community/Kokoro-82M-bf16",
-        "method": "Clause-chunked: each clause synthesized whole, then sent (no intra-clause streaming)",
+        "method": "Segment-chunked (first clause, then whole sentences): each segment synthesized whole, then sent",
         "voices": KOKORO_VOICES,
         "options": {},
     },
@@ -196,7 +196,7 @@ TTS_ENGINES = [
         "label": "Qwen3-TTS 1.7B CustomVoice (local, MLX)",
         "kind": "qwen3",
         "repo": "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
-        "method": "Clause-chunked + streamed audio: codec decoder emits audio every N s within each clause",
+        "method": "Segment-chunked (first clause, then whole sentences), audio streamed every N s within each segment",
         "voices": QWEN3_VOICES,
         "options": {
             "streaming_interval": {

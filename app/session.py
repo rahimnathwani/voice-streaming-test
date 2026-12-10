@@ -256,9 +256,12 @@ class Session:
         self.messages = []
         self.log.log("conversation_reset")
         await self.send({"type": "conversation_reset"})
+        if self.user_turn is None:
+            await self.set_state("listening" if self.running else "idle")
 
     async def close(self):
         await self.stop()
+        await self.claude.close()
         for eng in (self.stt, self.tts):
             if eng:
                 try:
@@ -421,7 +424,7 @@ class Session:
 
         async def run():
             if prev is not None:
-                await asyncio.gather(prev, return_exceptions=True)
+                await asyncio.wait({prev})
             try:
                 await coro
             except Exception as e:  # noqa: BLE001
@@ -474,8 +477,9 @@ class Session:
             {"type": "stt_final", "turn": ut.n, "text": text, "finalize_ms": round((t_final - t_close) * 1000)}
         )
         if self.cleanup is not None:
-            # the interrupted reply's heard text must land in history before this user message
-            await asyncio.gather(self.cleanup, return_exceptions=True)
+            # the interrupted reply's heard text must land in history before this user message;
+            # wait() rather than gather(): cancelling this task (Stop) must not cancel the cleanup
+            await asyncio.wait({self.cleanup})
         if not text:
             self.log.log("empty_turn", turn=ut.n)
             await self._reply_if_waiting(ut, t_close, t_final)
@@ -524,9 +528,18 @@ class Session:
         r = Response(n=ut.n, cfg=self.cfg)
         r.marks.update({"last_voiced": ut.last_voiced_perf, "turn_close": t_close, "stt_final": t_final})
         self.response = r
-        r.task = asyncio.create_task(self._run_response(r))
+        # the engine is taken now: a TTS switch during the awaits below would leave self.tts None
+        r.task = asyncio.create_task(self._run_response(r, self.tts))
 
-    async def _run_response(self, r: Response):
+    async def _run_response(self, r: Response, tts: TTSEngine):
+        try:
+            await self._generate(r, tts)
+        except Exception as e:  # noqa: BLE001 - a bug here must not leave the reply active forever
+            self.log.error("response_error", e, turn=r.n)
+            await self.send({"type": "error", "message": f"Reply failed: {e!r}"})
+            await self._finalize_response(r, _heard(r, None)[0] if r.audible else "", "error")
+
+    async def _generate(self, r: Response, tts: TTSEngine):
         llm_cfg = r.cfg["llm"]
         params = build_params(
             llm_cfg["model"],
@@ -546,7 +559,7 @@ class Session:
         await self.send(
             {"type": "assistant_start", "turn": r.n, "model": llm_cfg["model"], "reasoning": llm_cfg["reasoning"]}
         )
-        tts_stream = self.tts.open(r.n)
+        tts_stream = tts.open(r.n)
         r.tts_stream = tts_stream
         seg = Segmenter()
 
@@ -652,7 +665,7 @@ class Session:
                     time.perf_counter() - r.marks.get("playback_started", time.perf_counter())
                 )
                 r.drain_timer = asyncio.create_task(self._drain_watchdog(r, max(0.0, remaining) + 3.0))
-        except asyncio.CancelledError:
+        except BaseException:  # cancelled (barge-in, Stop) or failed: stop both sides
             llm_task.cancel()
             audio_task.cancel()
             await tts_stream.cancel()

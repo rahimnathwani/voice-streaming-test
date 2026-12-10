@@ -52,6 +52,9 @@ class Claude:
     def __init__(self):
         self.client = anthropic.AsyncAnthropic(max_retries=1)
 
+    async def close(self):
+        await self.client.close()
+
     async def stream(
         self,
         params: dict,

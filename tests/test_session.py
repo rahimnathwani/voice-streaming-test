@@ -7,7 +7,6 @@ import time
 import numpy as np
 
 from app.session import Session
-from app.stt import DeepgramSTT
 from app.tts import TTSStream
 
 SEG_SAMPLES = 24000  # every spoken segment is 1 s of audio
@@ -64,6 +63,9 @@ class FakeTTS:
 class FakeClaude:
     def __init__(self, reply: str):
         self.reply, self.requests = reply, []
+
+    async def close(self):
+        pass
 
     async def stream(self, params, on_thinking, on_text, marks):
         self.requests.append(params)
@@ -178,33 +180,6 @@ def test_completed_reply_goes_into_history_whole():
         assert s.messages[-1] == {"role": "assistant", "content": "Short answer."}
         assert any(m["type"] == "turn_metrics" and m["outcome"] == "completed" for m in s.ws.sent)
         await s.close()
-
-    run(go())
-
-
-def test_deepgram_results_go_to_the_finishing_turn_until_its_finalize_reply():
-    async def go():
-        from app.eventlog import EventLog
-
-        eng = DeepgramSTT({"model": "nova-3"}, "key", EventLog("dgtest"))
-        partials: list[str] = []
-
-        async def on_partial(text):
-            partials.append(text)
-
-        first = eng.start_turn(on_partial)
-        first.finishing = True  # waiting for its Finalize reply...
-        second = eng.start_turn(on_partial)  # ...while the user already talks again
-
-        def result(text, **flags):
-            return {"is_final": True, "channel": {"alternatives": [{"transcript": text}]}, **flags}
-
-        await eng._on_results(result("end of first"))
-        await eng._on_results(result("first done", from_finalize=True))
-        await eng._on_results(result("start of second"))
-        assert first.finals == ["end of first", "first done"] and first.finalized.is_set()
-        assert second.finals == ["start of second"]
-        eng.log.close()
 
     run(go())
 
@@ -417,6 +392,36 @@ def test_turn_taking_from_vad_frames_through_resume_and_barge_in(monkeypatch):
         await wait_for(lambda: r.finalized)
         assert s.messages[1:] == [{"role": "assistant", "content": "One.…"}]
         assert len(s.claude.requests) == 2  # the first, resumed-over reply was cancelled before audio
+        await s.close()
+
+    run(go())
+
+
+def test_reset_during_a_reply_returns_to_listening():
+    async def go():
+        s = make_session()
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        await wait_for(lambda: s.state == "speaking")
+        await s.reset_conversation()
+        assert s.state == "listening" and s.messages == [] and s.response is None
+        await s.close()
+
+    run(go())
+
+
+class BrokenTTS(FakeTTS):
+    def open(self, turn):
+        raise RuntimeError("engine was swapped out")
+
+
+def test_a_reply_that_crashes_is_finalized_not_left_active():
+    async def go():
+        s = make_session()
+        s.tts = BrokenTTS()
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        await wait_for(lambda: s.response is None)
+        assert s.state == "listening"
+        assert any(m.get("type") == "error" and "Reply failed" in m["message"] for m in s.ws.sent)
         await s.close()
 
     run(go())

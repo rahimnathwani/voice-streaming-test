@@ -4,6 +4,7 @@ import asyncio
 import json
 
 import numpy as np
+import pytest
 
 from app.eventlog import EventLog
 from app.stt import DeepgramSTT
@@ -84,12 +85,8 @@ def test_closing_the_engine_fails_its_open_turns_loudly():
         eng = engine(FakeSocket())
         t = eng.start_turn(noop)
         await eng.close()  # e.g. the user switched STT engine mid-turn
-        try:
+        with pytest.raises(RuntimeError):
             await t.feed(np.zeros(512, np.float32))
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("feed on a closed engine must raise")
 
     run(go())
 
@@ -105,12 +102,60 @@ def test_a_failed_connect_fails_the_queued_turns():
         t = eng.start_turn(noop)
         await t.feed(np.zeros(512, np.float32))
         await asyncio.sleep(0.01)
-        try:
+        with pytest.raises(ConnectionError):
             await t.finish()
-        except ConnectionError:
-            pass
-        else:
-            raise AssertionError("finish must report the connection failure")
+        await eng.close()
+
+    run(go())
+
+
+def test_deepgram_results_go_to_the_finishing_turn_until_its_finalize_reply():
+    async def go():
+        eng = DeepgramSTT({"model": "nova-3"}, "key", EventLog("dgtest"))
+        partials: list[str] = []
+
+        async def on_partial(text):
+            partials.append(text)
+
+        first = eng.start_turn(on_partial)
+        first.finishing = True  # waiting for its Finalize reply...
+        second = eng.start_turn(on_partial)  # ...while the user already talks again
+
+        def result(text, **flags):
+            return {"is_final": True, "channel": {"alternatives": [{"transcript": text}]}, **flags}
+
+        await eng._on_results(result("end of first"))
+        await eng._on_results(result("first done", from_finalize=True))
+        await eng._on_results(result("start of second"))
+        assert first.finals == ["end of first", "first done"] and first.finalized.is_set()
+        assert second.finals == ["start of second"]
+        eng.log.close()
+
+    run(go())
+
+
+def test_late_results_after_a_finalize_timeout_stay_with_their_turn(monkeypatch):
+    async def go():
+        eng = engine(FakeSocket())
+        first = eng.start_turn(noop)
+        real_wait_for = asyncio.wait_for
+
+        async def instant_timeout(aw, timeout):
+            aw.cancel()
+            raise TimeoutError
+
+        monkeypatch.setattr(asyncio, "wait_for", instant_timeout)
+        await first.finish()  # Deepgram is slow: gives up waiting
+        monkeypatch.setattr(asyncio, "wait_for", real_wait_for)
+        second = eng.start_turn(noop)
+        second.finishing = True
+
+        def result(text, **flags):
+            return {"is_final": True, "channel": {"alternatives": [{"transcript": text}]}, **flags}
+
+        await eng._on_results(result("late words of first", from_finalize=True))
+        await eng._on_results(result("second"))
+        assert second.finals == ["second"] and not second.finalized.is_set()
         await eng.close()
 
     run(go())

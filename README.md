@@ -58,9 +58,9 @@ graph TB
 | **STT: Deepgram Nova-3** | cloud | native: WebSocket, interim and final results |
 | **STT: Nemotron 3.5 streaming 0.6B** | local MLX | native: cache-aware RNNT, incremental every 80 ms; lookahead 80, 320, 560 or 1120 ms |
 | **STT: Parakeet TDT v3, Cohere Transcribe 2 Nano/Full, Qwen3-ASR 0.6B/1.7B, Whisper turbo** | local MLX | pseudo: re-transcribe the growing utterance every N ms |
-| **TTS: Deepgram Aura-2** | cloud | native: clauses pushed over WebSocket, audio streamed back |
-| **TTS: Kokoro 82M** | local MLX | clause-chunked: each clause synthesized whole |
-| **TTS: Qwen3-TTS 1.7B CustomVoice** | local MLX | clause-chunked, with audio streamed within each clause every N s |
+| **TTS: Deepgram Aura-2** | cloud | native: segments pushed over WebSocket, audio streamed back |
+| **TTS: Kokoro 82M** | local MLX | segment-chunked: each segment synthesized whole |
+| **TTS: Qwen3-TTS 1.7B CustomVoice** | local MLX | segment-chunked, with audio streamed within each segment every N s |
 
 Reasoning options per model, verified against the API:
 

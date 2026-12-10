@@ -76,7 +76,8 @@ class DeepgramSTT:
         self.last_send = 0.0
         self.closed = False
         self._connect_lock = asyncio.Lock()
-        self.outq: asyncio.Queue[bytes | str] = asyncio.Queue()  # PCM bytes or JSON control messages
+        # (turn, PCM bytes or a JSON control message)
+        self.outq: asyncio.Queue[tuple[DeepgramTurn, bytes | str]] = asyncio.Queue()
         self.sender: asyncio.Task | None = None
 
     def url(self) -> str:
@@ -152,6 +153,7 @@ class DeepgramSTT:
             for t in self.turns:
                 if t.finalize_sent.is_set():  # its Finalize went out on this socket: no reply will come
                     t.finalized.set()
+            self.turns = [t for t in self.turns if not t.finalize_sent.is_set()]
 
     async def _on_results(self, msg: dict):
         alt = (msg.get("channel") or {}).get("alternatives") or [{}]
@@ -240,6 +242,7 @@ class DeepgramTurn:
 
     async def finish(self) -> str:
         self.finishing = True
+        abandoned = False
         self.eng.send(self, json.dumps({"type": "Finalize"}))  # queued behind this turn's audio
         try:
             # the reply deadline starts once Finalize is on the wire, not while a reconnect holds it
@@ -250,8 +253,14 @@ class DeepgramTurn:
             await asyncio.wait_for(done, timeout=2.5)
         except TimeoutError:
             self.eng.log.log("stt_finalize_timeout", provider="deepgram")
+            # Deepgram will still answer this Finalize: until it does, its late results must land
+            # here, not in the next turn. Its from_finalize result drops it (on_result); a reply that
+            # never comes is given up on after a while.
+            abandoned = True
+            asyncio.get_running_loop().call_later(10, self.eng._drop, self)
         finally:
-            self.eng._drop(self)
+            if not abandoned:
+                self.eng._drop(self)
         if self.error is not None:
             raise self.error
         return " ".join(self.finals).strip() or self.interim

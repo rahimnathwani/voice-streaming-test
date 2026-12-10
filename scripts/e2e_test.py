@@ -14,12 +14,17 @@ import asyncio
 import json
 import os
 import struct
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import soundfile as sf
 from websockets.asyncio.client import connect
+
+from app.catalog import STT_ENGINES, TTS_ENGINES
 
 URL = f"ws://127.0.0.1:{os.environ.get('PORT', '8770')}/ws"
 PROBE_DIR = Path(os.environ.get("VST_PROBE_DIR", Path(__file__).resolve().parent.parent / "logs" / "probe"))
@@ -181,17 +186,8 @@ async def main():
     a = ap.parse_args()
     combos = [(a.stt, a.tts)]
     if a.matrix:
-        stts = [
-            "deepgram-nova-3",
-            "nemotron-3.5-streaming",
-            "parakeet-tdt-0.6b-v3",
-            "cohere-transcribe-2-nano",
-            "cohere-transcribe-2-full",
-            "qwen3-asr-0.6b",
-            "qwen3-asr-1.7b",
-            "whisper-large-v3-turbo",
-        ]
-        ttss = ["deepgram-aura-2", "kokoro-82m", "qwen3-tts-1.7b"]
+        stts = [e["id"] for e in STT_ENGINES]
+        ttss = [e["id"] for e in TTS_ENGINES]
         combos = [(s, "kokoro-82m") for s in stts] + [("nemotron-3.5-streaming", t) for t in ttss if t != "kokoro-82m"]
     summary = []
     for stt, tts in combos:
