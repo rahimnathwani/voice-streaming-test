@@ -3,6 +3,10 @@
 `method` strings are shown verbatim in the UI so the streaming technique is always visible.
 """
 
+from dataclasses import asdict
+
+from .turn import TurnParams
+
 # ---------------------------------------------------------------- Claude
 # Reasoning options per model, verified against the live API (scripts/probe_claude.py):
 #  - Opus 5.5 rejects any form of thinking-off (400 at every effort).
@@ -195,7 +199,11 @@ TTS_ENGINES = [
         "method": "Clause-chunked + streamed audio: codec decoder emits audio every N s within each clause",
         "voices": QWEN3_VOICES,
         "options": {
-            "streaming_interval": {"label": "Audio chunk interval (s)", "values": [0.32, 0.48, 0.64, 0.96], "default": 0.32}
+            "streaming_interval": {
+                "label": "Audio chunk interval (s)",
+                "values": [0.32, 0.48, 0.64, 0.96],
+                "default": 0.32,
+            }
         },
     },
 ]
@@ -209,23 +217,18 @@ TURN_TAKING = {
     "barge_in": "Silero VAD with stricter threshold + minimum speech duration while the assistant is responding",
 }
 
-TURN_DEFAULTS = {
-    "vad_threshold": 0.5,  # speech probability to count a frame as speech
-    "min_speech_ms": 128,  # speech needed to open a user turn
-    "pause_ms": 224,  # silence before asking Smart Turn whether the turn is over
-    "smart_turn_threshold": 0.5,
-    "max_silence_ms": 1600,  # end the turn regardless after this much silence
-    "barge_in_threshold": 0.7,  # stricter VAD threshold while assistant is active (echo safety)
-    "barge_in_ms": 288,  # speech needed to interrupt the assistant
-    "preroll_ms": 320,  # audio before the detected speech start that is sent to STT
-}
+TURN_DEFAULTS = asdict(TurnParams())
 
 
 def public_catalog() -> dict:
     """Shape sent to the browser."""
     return {
         "llm_models": [
-            {"id": m["id"], "label": m["label"], "reasoning": [{"id": r, "label": REASONING_LABELS[r]} for r in m["reasoning"]]}
+            {
+                "id": m["id"],
+                "label": m["label"],
+                "reasoning": [{"id": r, "label": REASONING_LABELS[r]} for r in m["reasoning"]],
+            }
             for m in LLM_MODELS
         ],
         "stt": [{k: e[k] for k in ("id", "label", "method", "options")} for e in STT_ENGINES],
@@ -235,7 +238,7 @@ def public_catalog() -> dict:
                 "label": e["label"],
                 "method": e["method"],
                 "options": e["options"],
-                "voices": [{"id": v, "label": l} for v, l in e["voices"]],
+                "voices": [{"id": vid, "label": label} for vid, label in e["voices"]],
             }
             for e in TTS_ENGINES
         ],

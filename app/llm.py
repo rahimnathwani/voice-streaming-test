@@ -10,7 +10,7 @@ an interrupted reply never trips the thinking-block replay checks.
 """
 
 import time
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 import anthropic
 
@@ -64,7 +64,9 @@ class Claude:
         use_fb = LLM_BY_ID[params["model"]]["fallbacks"]
         marks["request"] = time.perf_counter()
         if use_fb:
-            cm = self.client.beta.messages.stream(betas=["server-side-fallback-2026-07-01"], fallbacks="default", **params)
+            cm = self.client.beta.messages.stream(
+                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **params
+            )
         else:
             cm = self.client.messages.stream(**params)
         block_types = []

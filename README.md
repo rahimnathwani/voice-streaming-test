@@ -2,11 +2,52 @@
 
 A local web demo of a voice conversation: streaming speech-to-text, Claude, and streaming text-to-speech. Every part can be swapped from the page, and every turn is logged so it can be analyzed later.
 
+Needs an Apple Silicon Mac (the local models run on MLX) and [uv](https://docs.astral.sh/uv/).
+
 ```
+cp .env.example .env               # ANTHROPIC_API_KEY, DEEPGRAM_API_KEY (Deepgram only for its engines)
 uv run python -m app.server        # http://localhost:8770
 ```
 
-Keys come from `.env` (`ANTHROPIC_API_KEY`, `DEEPGRAM_API_KEY`); see `.env.example`.
+Local models download from Hugging Face on first use; the larger ones take a few GB each.
+
+## How it works
+
+```mermaid
+graph TB
+    subgraph Browser
+        MIC[Mic worklet 16 kHz PCM]
+        PLAY[Playback worklet 24 kHz]
+    end
+    subgraph Server [Server one Session per WebSocket]
+        VAD[Silero VAD on CPU]
+        ST[Smart Turn end of turn on CPU]
+        STT[STT engine]
+        LLM[Claude streaming]
+        SEG[Segmenter clauses and sentences]
+        TTS[TTS engine]
+    end
+    MLX[One MLX thread for all local STT and TTS models]
+    MIC --> VAD --> ST
+    VAD --> STT
+    ST -- turn over --> STT --> LLM --> SEG --> TTS --> PLAY
+    PLAY -- playback events --> Server
+    STT -.-> MLX
+    TTS -.-> MLX
+```
+
+| Module | Role |
+|---|---|
+| `app/server.py` | FastAPI: static page, `/api/catalog`, one WebSocket per browser tab |
+| `app/session.py` | the conversation state machine: user turns, replies, barge-in, metrics |
+| `app/turn.py` | Silero VAD and Smart Turn through onnxruntime, and the turn-taking parameters |
+| `app/stt.py`, `app/tts.py` | engines behind small `STTEngine`/`TTSEngine` protocols, Deepgram or local MLX |
+| `app/llm.py` | request shape per model and reasoning level, streaming with timing marks |
+| `app/segmenter.py` | cuts Claude's stream into speakable pieces: the first one early, then whole sentences |
+| `app/mlxworker.py` | the single MLX thread, with queue-wait and run time for every call |
+| `app/eventlog.py` | JSONL event log and WAV recordings, written off the event loop |
+| `app/catalog.py` | every model, engine, voice and option the UI offers |
+| `web/` | the page, plus audio worklets for mic capture and gapless playback |
 
 ## Choices in the UI
 
@@ -64,18 +105,29 @@ All thresholds can be edited under **Turn-taking** in the page.
 | **`sys_mem`** | every 5 s: this process's major page faults, system swap-ins, compressed memory, load average, and MLX's own memory (`mlx_active_mb` live arrays, `mlx_cache_mb` freed GPU buffers kept for reuse, `mlx_peak_mb`). Page faults mean memory had been swapped or compressed away; reading it back stalls every thread. The MLX buffer cache is capped at 1 GB (`VST_MLX_CACHE_MB`) |
 
 ```
-uv run scripts/analyze.py                        # per-turn latency table
-uv run scripts/analyze.py --by stt               # median/p90 per STT engine (also: tts, llm)
-uv run scripts/analyze.py --last 1 --timeline 3  # every event of turn 3, with relative times
-uv run scripts/analyze.py --errors               # errors, warnings, stalls, paging
+uv run python scripts/analyze.py                        # per-turn latency table
+uv run python scripts/analyze.py --by stt               # median/p90 per STT engine (also: tts, llm)
+uv run python scripts/analyze.py --last 1 --timeline 3  # every event of turn 3, with relative times
+uv run python scripts/analyze.py --errors               # errors, warnings, stalls, paging
 ```
 
 **Key metric:** `voice_to_voice_ms` runs from the arrival of your last voiced audio frame at the server to the browser playing the first reply sample. It breaks down into `endpoint_ms`, `stt_finalize_ms`, `llm_ttft_ms`, `first_segment_ms`, `tts_first_audio_ms` and `playback_start_lag_ms`.
 
+## Development
+
+```
+uv run pytest                      # unit tests: segmenter, heard-text truncation, request shapes, turn-taking
+uv run ruff check . && uv run ruff format --check .
+```
+
+The unit tests need no keys, models or network. The end-to-end test below needs all three.
+
 ## Scripts
 
-- **`scripts/e2e_test.py`:** headless end-to-end test that acts like the browser. Pass `--matrix` for every engine or `--barge-in` to test interruption.
+Run each with `uv run python scripts/<name>.py`. The ones that call Claude cost real money, a few cents per run.
+
+- **`scripts/e2e_test.py`:** headless end-to-end test against a running server that acts like the browser. It streams `utterance_16k.wav` (made by `probe_local.py tts`) as mic audio. Pass `--matrix` for every engine or `--barge-in` to test interruption. Set `PORT` to test a second server alongside the one you're using.
 - **`scripts/probe_claude.py`:** checks which model and reasoning combinations the API accepts.
 - **`scripts/probe_thinking_display.py`:** A/B test of thinking summary latency.
 - **`scripts/probe_ttft.py`:** replays a logged request to A/B test first-token time with prompt caching and the server-side fallback on and off.
-- **`scripts/probe_local.py`:** load time and speed of each local model.
+- **`scripts/probe_local.py`:** load time and speed of each local model. Writes to `VST_PROBE_DIR` (default `logs/probe`).

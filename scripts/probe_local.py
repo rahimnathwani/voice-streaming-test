@@ -1,8 +1,12 @@
 """Smoke-test every local model: load time, first-chunk latency, accuracy on a synthetic utterance.
 
-Usage: uv run scripts/probe_local.py [tts|stt|vad|all]
+Usage: uv run python scripts/probe_local.py [tts|stt|vad|all]
+
+`tts` also writes utterance_16k.wav, the test utterance scripts/e2e_test.py streams as mic audio.
+Output goes to $VST_PROBE_DIR (default logs/probe).
 """
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -11,7 +15,7 @@ import mlx.core as mx
 import numpy as np
 import soundfile as sf
 
-OUT = Path("/Volumes/2TB Blue/claude-tmp/voice-streaming-test/probe")
+OUT = Path(os.environ.get("VST_PROBE_DIR", Path(__file__).resolve().parent.parent / "logs" / "probe"))
 OUT.mkdir(parents=True, exist_ok=True)
 TEXT = "Hello there. Can you tell me what the weather will be like in Paris tomorrow afternoon?"
 WAV16 = OUT / "utterance_16k.wav"
@@ -43,7 +47,9 @@ def probe_tts():
             chunks.append(np.array(r.audio))
             sr = r.sample_rate
         audio = np.concatenate(chunks)
-        print(f"kokoro run{run}: first={first:.3f}s total={t() - t0:.3f}s dur={len(audio) / sr:.2f}s sr={sr} chunks={len(chunks)}")
+        print(
+            f"kokoro run{run}: first={first:.3f}s total={t() - t0:.3f}s dur={len(audio) / sr:.2f}s sr={sr} chunks={len(chunks)}"
+        )
     sf.write(OUT / "kokoro.wav", audio, sr)
     sf.write(WAV16, resample(audio, sr, 16000), 16000)
 
@@ -55,12 +61,16 @@ def probe_tts():
         t0 = t()
         first = None
         chunks = []
-        for r in q.generate(TEXT, voice=q.get_supported_speakers()[0], lang_code="english", stream=True, streaming_interval=interval):
+        for r in q.generate(
+            TEXT, voice=q.get_supported_speakers()[0], lang_code="english", stream=True, streaming_interval=interval
+        ):
             first = first or t() - t0
             chunks.append(np.array(r.audio))
             sr = r.sample_rate
         audio = np.concatenate(chunks)
-        print(f"qwen3-tts interval={interval}: first={first:.3f}s total={t() - t0:.3f}s dur={len(audio) / sr:.2f}s sr={sr} chunks={len(chunks)}")
+        print(
+            f"qwen3-tts interval={interval}: first={first:.3f}s total={t() - t0:.3f}s dur={len(audio) / sr:.2f}s sr={sr} chunks={len(chunks)}"
+        )
     sf.write(OUT / "qwen3tts.wav", audio, sr)
     mx.clear_cache()
 
@@ -84,10 +94,18 @@ def probe_stt():
         times = []
         for _ in range(2):
             t0 = t()
-            kw = {"language": "en"} if "whisper" in repo else ({"language": "en", "transcript_mode": "clean"} if "cohere" in repo else ({"language": "English"} if "Qwen3" in repo else {}))
+            kw = (
+                {"language": "en"}
+                if "whisper" in repo
+                else (
+                    {"language": "en", "transcript_mode": "clean"}
+                    if "cohere" in repo
+                    else ({"language": "English"} if "Qwen3" in repo else {})
+                )
+            )
             res = m.generate(mx.array(audio), **kw)
             times.append(t() - t0)
-        print(f"{repo}: load={load_s:.2f}s decode={['%.3f' % x for x in times]} text={res.text.strip()!r}")
+        print(f"{repo}: load={load_s:.2f}s decode={[f'{x:.3f}' for x in times]} text={res.text.strip()!r}")
         del m
         mx.clear_cache()
 
@@ -120,7 +138,9 @@ def probe_stt():
         tail0 = t()
         while not s.done:
             out.extend(s.step(max_decode_tokens=8))
-        print(f"  first text after {first}s of audio, mean step {1000 * np.mean(step_times):.1f}ms max {1000 * np.max(step_times):.1f}ms, close-drain {1000 * (t() - tail0):.0f}ms")
+        print(
+            f"  first text after {first}s of audio, mean step {1000 * np.mean(step_times):.1f}ms max {1000 * np.max(step_times):.1f}ms, close-drain {1000 * (t() - tail0):.0f}ms"
+        )
         print("  text:", "".join(out).strip())
         break
 
@@ -128,7 +148,7 @@ def probe_stt():
 def probe_vad():
     from mlx_audio.vad import load
 
-    audio, sr = sf.read(WAV16, dtype="float32")
+    audio, _sr = sf.read(WAV16, dtype="float32")
     v = load("mlx-community/silero-vad")
     st = v.initial_state(sample_rate=16000)
     probs = []

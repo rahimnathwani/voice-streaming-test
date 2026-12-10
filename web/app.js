@@ -1,6 +1,7 @@
 // Voice streaming test bench: browser client.
 const $ = (id) => document.getElementById(id);
 const LS_KEY = "vst-settings-v1";
+const AUDIO_KIND_TTS = 1; // first byte of binary frames from the server (see app/session.py)
 
 let CAT = null;
 let ws = null;
@@ -103,13 +104,15 @@ async function init() {
   const info = $("turn-info");
   for (const [k, v] of Object.entries(CAT.turn_taking)) {
     const li = document.createElement("li");
-    li.innerHTML = `<b>${k.replace(/_/g, " ")}:</b> ${v}`;
+    const b = document.createElement("b");
+    b.textContent = `${k.replaceAll("_", " ")}: `;
+    li.append(b, v);
     info.appendChild(li);
   }
   const tp = $("turn-params");
   for (const [k, v] of Object.entries(CAT.turn_defaults)) {
     const lab = document.createElement("label");
-    lab.textContent = k.replace(/_/g, " ");
+    lab.textContent = k.replaceAll("_", " ");
     const inp = document.createElement("input");
     inp.type = "number";
     inp.step = k.includes("threshold") ? "0.05" : "16";
@@ -194,7 +197,7 @@ function clientEvent(event, extra = {}) {
 }
 
 function connect() {
-  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
   ws.onopen = () => { setState("connected"); updateButtons(); pushConfig(); };
   ws.onclose = () => { setState("disconnected"); running = false; updateButtons(); setTimeout(connect, 1500); };
@@ -205,7 +208,7 @@ function onBinary(buf) {
   const dv = new DataView(buf);
   const kind = dv.getUint8(0);
   const turn = dv.getUint32(1, true);
-  if (kind !== 1 || !playNode) return;
+  if (kind !== AUDIO_KIND_TTS || !playNode) return;
   const i16 = new Int16Array(buf.slice(5));
   const f32 = new Float32Array(i16.length);
   for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
@@ -338,7 +341,7 @@ function onMetrics(m) {
 
 function setState(s) {
   const el = $("state");
-  el.textContent = s.replace("_", " ");
+  el.textContent = s.replaceAll("_", " ");
   el.className = `pill ${s}`;
 }
 

@@ -1,32 +1,74 @@
-"""A/B: does display=summarized delay the first text token vs display=omitted? Sequential runs."""
-import asyncio, time, statistics as st
-from dotenv import load_dotenv
+"""A/B: does thinking display "summarized" delay the first text token compared with "omitted"?
+
+Runs sequentially, alternating the order of the two arms, so neither gets a warm-connection edge.
+Calls the API for real.
+
+  uv run python scripts/probe_thinking_display.py
+"""
+
+import asyncio
+import statistics
+import time
+from pathlib import Path
+
 import anthropic
-load_dotenv()
-c = anthropic.AsyncAnthropic()
-Q = ["What's a good way to learn to juggle? Answer in two sentences.",
-     "If a train leaves at 3:40 and the trip takes 2 hours 35 minutes, when does it arrive? One sentence.",
-     "Give me one surprising fact about octopuses, briefly."]
-async def one(model, effort, display, q):
-    t0 = time.perf_counter(); ft = fx = None
-    async with c.messages.stream(model=model, max_tokens=4000, thinking={"type": "adaptive", "display": display},
-                                 output_config={"effort": effort}, messages=[{"role": "user", "content": q}]) as s:
-        async for e in s:
-            if e.type == "content_block_delta":
-                if e.delta.type == "thinking_delta" and ft is None: ft = time.perf_counter() - t0
-                if e.delta.type == "text_delta" and fx is None: fx = time.perf_counter() - t0
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
+QUESTIONS = [
+    "What's a good way to learn to juggle? Answer in two sentences.",
+    "If a train leaves at 3:40 and the trip takes 2 hours 35 minutes, when does it arrive? One sentence.",
+    "Give me one surprising fact about octopuses, briefly.",
+]
+MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+EFFORT = "high"
+REPS = 2
+
+client = anthropic.AsyncAnthropic()
+
+
+async def ttft(model: str, display: str, question: str) -> tuple[float | None, int]:
+    t0 = time.perf_counter()
+    first_text = None
+    async with client.messages.stream(
+        model=model,
+        max_tokens=4000,
+        thinking={"type": "adaptive", "display": display},
+        output_config={"effort": EFFORT},
+        messages=[{"role": "user", "content": question}],
+    ) as s:
+        async for ev in s:
+            if ev.type == "content_block_delta" and ev.delta.type == "text_delta" and first_text is None:
+                first_text = time.perf_counter() - t0
         m = await s.get_final_message()
-    return fx, m.usage.output_tokens
+    return first_text, m.usage.output_tokens
+
+
 async def main():
-    for model, effort in [("claude-opus-5-5", "high"), ("claude-sonnet-5-5", "high"), ("claude-haiku-5-5", "high")]:
-        res = {"summarized": [], "omitted": []}
-        for rep in range(2):
-            for q in Q:
-                for d in (("summarized", "omitted") if rep % 2 == 0 else ("omitted", "summarized")):
+    for model in MODELS:
+        runs: dict[str, list[tuple[float, int]]] = {"summarized": [], "omitted": []}
+        for rep in range(REPS):
+            order = ("summarized", "omitted") if rep % 2 == 0 else ("omitted", "summarized")
+            for q in QUESTIONS:
+                for display in order:
                     try:
-                        fx, out = await one(model, effort, d, q); res[d].append((fx, out))
+                        t, out = await ttft(model, display, q)
                     except anthropic.APIStatusError as e:
-                        print("err", model, d, e.status_code)
-        for d, v in res.items():
-            print(f"{model} effort={effort} {d:10}: ttft median={st.median(x[0] for x in v):.2f}s  runs={[round(x[0],2) for x in v]} out_tokens median={st.median(x[1] for x in v)}", flush=True)
-asyncio.run(main())
+                        print(f"error {model} {display}: {e.status_code}")
+                        continue
+                    if t is not None:
+                        runs[display].append((t, out))
+        for display, v in runs.items():
+            if not v:
+                continue
+            times = [round(t, 2) for t, _ in v]
+            print(
+                f"{model} effort={EFFORT} {display:10}: ttft median {statistics.median(times):.2f}s "
+                f"runs={times} output tokens median {statistics.median(o for _, o in v)}",
+                flush=True,
+            )
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

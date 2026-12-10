@@ -9,15 +9,16 @@ Engine kinds:
 import asyncio
 import json
 import time
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import Protocol
 from urllib.parse import urlencode
 
 import numpy as np
 
 from . import mlxworker
+from .audio import MIC_SR, to_pcm16
 from .eventlog import EventLog
 
-SR = 16000
 PartialCb = Callable[[str], Awaitable[None]]
 
 _MODEL_CACHE: dict[str, object] = {}  # repo -> loaded model (process-wide, MLX thread owns it)
@@ -27,7 +28,7 @@ def _load_mlx_stt(spec: dict):
     repo = spec["repo"]
     if repo in _MODEL_CACHE:
         return _MODEL_CACHE[repo], False
-    # keep at most one STT model resident besides the requested one
+    # one STT model resident at a time: drop the old one before loading the new
     for k in list(_MODEL_CACHE):
         del _MODEL_CACHE[k]
     import mlx.core as mx
@@ -43,16 +44,20 @@ def _load_mlx_stt(spec: dict):
     return model, True
 
 
-def _f32_to_i16_bytes(x: np.ndarray) -> bytes:
-    return (np.clip(x, -1, 1) * 32767).astype("<i2").tobytes()
+class STTTurn(Protocol):
+    """One user utterance. Partials go to the on_partial callback given to start_turn."""
 
-
-class STTTurn:
-    text: str = ""
+    text: str
 
     async def feed(self, pcm: np.ndarray) -> None: ...
-    async def finish(self) -> str: ...
+    async def finish(self) -> str: ...  # final transcript
     async def cancel(self) -> None: ...
+
+
+class STTEngine(Protocol):
+    async def load(self) -> None: ...  # connect or load + warm up the model
+    def start_turn(self, on_partial: PartialCb) -> STTTurn: ...
+    async def close(self) -> None: ...
 
 
 # ================================================================== Deepgram
@@ -62,7 +67,7 @@ class DeepgramSTT:
         self.ws = None
         self.reader = None
         self.keepalive = None
-        self.turn: "DeepgramTurn | None" = None
+        self.turn: DeepgramTurn | None = None
         self.last_send = 0.0
         self._connect_lock = asyncio.Lock()
 
@@ -71,7 +76,7 @@ class DeepgramSTT:
             "model": self.spec["model"],
             "language": "en",
             "encoding": "linear16",
-            "sample_rate": SR,
+            "sample_rate": MIC_SR,
             "channels": 1,
             "interim_results": "true",
             "smart_format": "true",
@@ -91,9 +96,17 @@ class DeepgramSTT:
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
             t0 = time.perf_counter()
-            self.ws = await connect(self.url(), additional_headers={"Authorization": f"Token {self.key}"}, max_size=None)
+            self.ws = await connect(
+                self.url(), additional_headers={"Authorization": f"Token {self.key}"}, max_size=None
+            )
             rid = self.ws.response.headers.get("dg-request-id") if self.ws.response else None
-            self.log.log("stt_connect", provider="deepgram", url=self.url(), connect_ms=round((time.perf_counter() - t0) * 1000, 1), request_id=rid)
+            self.log.log(
+                "stt_connect",
+                provider="deepgram",
+                url=self.url(),
+                connect_ms=round((time.perf_counter() - t0) * 1000, 1),
+                request_id=rid,
+            )
             self.last_send = time.perf_counter()
             self.reader = asyncio.create_task(self._read(self.ws))
             if self.keepalive is None or self.keepalive.done():
@@ -147,7 +160,7 @@ class DeepgramSTT:
 
     async def send_audio(self, pcm: np.ndarray):
         await self.ensure_connected()
-        await self.ws.send(_f32_to_i16_bytes(pcm))
+        await self.ws.send(to_pcm16(pcm))
         self.last_send = time.perf_counter()
 
     def start_turn(self, on_partial: PartialCb) -> "DeepgramTurn":
@@ -166,7 +179,7 @@ class DeepgramSTT:
                 pass
 
 
-class DeepgramTurn(STTTurn):
+class DeepgramTurn:
     def __init__(self, eng: DeepgramSTT, on_partial: PartialCb):
         self.eng, self.on_partial = eng, on_partial
         self.finals: list[str] = []
@@ -196,7 +209,7 @@ class DeepgramTurn(STTTurn):
         try:
             await self.eng.ws.send(json.dumps({"type": "Finalize"}))
             await asyncio.wait_for(self.finalized.wait(), timeout=2.5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self.eng.log.log("stt_finalize_timeout", provider="deepgram")
         self.eng.turn = None
         return " ".join(self.finals).strip() or self.interim
@@ -218,7 +231,7 @@ class MlxSessionSTT:
             load_ms = (time.perf_counter() - t0) * 1000
             t1 = time.perf_counter()
             s = model.create_streaming_session(**self._session_kwargs())
-            s.feed(np.random.default_rng(0).normal(0, 0.01, SR).astype(np.float32))
+            s.feed(np.random.default_rng(0).normal(0, 0.01, MIC_SR).astype(np.float32))
             s.step(max_decode_tokens=16)
             s.close()
             while not s.done:
@@ -226,7 +239,16 @@ class MlxSessionSTT:
             return model, fresh, load_ms, (time.perf_counter() - t1) * 1000
 
         (self.model, fresh, load_ms, warm_ms), st = await mlxworker.run(_load)
-        self.log.log("model_load", kind="stt", engine=self.spec["id"], repo=self.spec["repo"], fresh=fresh, load_ms=round(load_ms), warmup_ms=round(warm_ms), queue_wait_ms=round(st.wait_ms))
+        self.log.log(
+            "model_load",
+            kind="stt",
+            engine=self.spec["id"],
+            repo=self.spec["repo"],
+            fresh=fresh,
+            load_ms=round(load_ms),
+            warmup_ms=round(warm_ms),
+            queue_wait_ms=round(st.wait_ms),
+        )
 
     def _session_kwargs(self):
         kw = {"language": "en-US"}
@@ -241,7 +263,7 @@ class MlxSessionSTT:
         pass
 
 
-class MlxSessionTurn(STTTurn):
+class MlxSessionTurn:
     """feed() never blocks: audio is queued and a pump task steps the model on the MLX thread
     every 80 ms of audio, so speech detection is never held up by STT work."""
 
@@ -341,11 +363,20 @@ class MlxRedecodeSTT:
             model, fresh = _load_mlx_stt(self.spec)
             load_ms = (time.perf_counter() - t0) * 1000
             t1 = time.perf_counter()
-            self._decode_with(model, np.random.default_rng(0).normal(0, 0.01, SR).astype(np.float32))
+            self._decode_with(model, np.random.default_rng(0).normal(0, 0.01, MIC_SR).astype(np.float32))
             return model, fresh, load_ms, (time.perf_counter() - t1) * 1000
 
         (self.model, fresh, load_ms, warm_ms), st = await mlxworker.run(_load)
-        self.log.log("model_load", kind="stt", engine=self.spec["id"], repo=self.spec["repo"], fresh=fresh, load_ms=round(load_ms), warmup_ms=round(warm_ms), queue_wait_ms=round(st.wait_ms))
+        self.log.log(
+            "model_load",
+            kind="stt",
+            engine=self.spec["id"],
+            repo=self.spec["repo"],
+            fresh=fresh,
+            load_ms=round(load_ms),
+            warmup_ms=round(warm_ms),
+            queue_wait_ms=round(st.wait_ms),
+        )
 
     def _decode_with(self, model, audio: np.ndarray) -> str:
         import mlx.core as mx
@@ -363,7 +394,7 @@ class MlxRedecodeSTT:
         pass
 
 
-class MlxRedecodeTurn(STTTurn):
+class MlxRedecodeTurn:
     def __init__(self, eng: MlxRedecodeSTT, on_partial: PartialCb):
         self.eng, self.on_partial = eng, on_partial
         self.chunks: list[np.ndarray] = []
@@ -379,18 +410,25 @@ class MlxRedecodeTurn(STTTurn):
         self.n += len(pcm)
 
     async def _decode_now(self, kind: str) -> str:
-        audio = np.concatenate(self.chunks) if self.chunks else np.zeros(SR // 10, np.float32)
+        audio = np.concatenate(self.chunks) if self.chunks else np.zeros(MIC_SR // 10, np.float32)
         n = len(audio)
         text, st = await mlxworker.run(self.eng.decode, audio)
         self.decoded_n = n
-        self.decodes.append({"kind": kind, "audio_ms": round(n / SR * 1000), "run_ms": round(st.run_ms, 1), "wait_ms": round(st.wait_ms, 1)})
+        self.decodes.append(
+            {
+                "kind": kind,
+                "audio_ms": round(n / MIC_SR * 1000),
+                "run_ms": round(st.run_ms, 1),
+                "wait_ms": round(st.wait_ms, 1),
+            }
+        )
         return text
 
     async def _loop(self):
         try:
             while True:
                 await asyncio.sleep(self.eng.interval_ms / 1000)
-                if self.n - self.decoded_n < SR * 0.15:  # need >=150 ms of new audio
+                if self.n - self.decoded_n < MIC_SR * 0.15:  # need >=150 ms of new audio
                     continue
                 async with self.lock:
                     text = await self._decode_now("partial")
@@ -404,14 +442,16 @@ class MlxRedecodeTurn(STTTurn):
         self.loop_task.cancel()
         async with self.lock:
             self.text = await self._decode_now("final")
-        self.eng.log.log("stt_redecode_stats", engine=self.eng.spec["id"], interval_ms=self.eng.interval_ms, decodes=self.decodes)
+        self.eng.log.log(
+            "stt_redecode_stats", engine=self.eng.spec["id"], interval_ms=self.eng.interval_ms, decodes=self.decodes
+        )
         return self.text
 
     async def cancel(self):
         self.loop_task.cancel()
 
 
-def make_stt(spec: dict, opts: dict, keys: dict, log: EventLog):
+def make_stt(spec: dict, opts: dict, keys: dict, log: EventLog) -> STTEngine:
     if spec["kind"] == "deepgram":
         return DeepgramSTT(spec, opts, keys["DEEPGRAM_API_KEY"], log)
     if spec["kind"] == "mlx_session":

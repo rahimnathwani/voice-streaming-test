@@ -18,6 +18,15 @@ def _sentence_ends(b: str):
         if word in _ABBREV or (len(word) == 1 and word.isalpha() and b[m.start()] == "."):
             continue
         yield m
+
+
+def _last(it):
+    last = None
+    for last in it:  # noqa: B007
+        pass
+    return last
+
+
 _MD = [
     (re.compile(r"```.*?```", re.S), " "),
     (re.compile(r"`([^`]*)`"), r"\1"),
@@ -45,6 +54,7 @@ class Segmenter:
         self.max_chars = max_chars
 
     def push(self, delta: str) -> list[str]:
+        """Add streamed text; return the segments it completed, ready to speak."""
         self.buf += delta
         out = []
         while True:
@@ -57,45 +67,27 @@ class Segmenter:
                 self.count += 1
         return out
 
-    def _cut(self):
-        b = self.buf
-        # paragraph break always ends a segment
-        nl = b.find("\n")
-        if nl != -1 and b[:nl].strip():
-            self.buf = b[nl + 1 :]
-            return b[:nl]
-        if nl == 0:
-            self.buf = b[1:]
-            return None if not self.buf else self._cut()
-        if self.count == 0:
-            m = None
-            for m in _CLAUSE.finditer(b):
-                if m.end() >= self.first_min_chars:
-                    break
-            else:
-                m = None
-            s = next(_sentence_ends(b), None)
-            cands = [x.end() for x in (m, s) if x is not None]
-            if cands:
-                end = min(cands)
-                self.buf = b[end:]
-                return b[:end]
+    def _cut(self) -> str | None:
+        """Remove and return the next segment from the buffer, or None if it isn't complete yet."""
+        b = self.buf.lstrip("\n")
+        self.buf = b
+        if "\n" in b:  # a paragraph break always ends a segment
+            end = b.index("\n")
+        elif self.count == 0:
+            # first segment: the earlier of a sentence end and a clause break after a few words
+            clause = next((m.end() for m in _CLAUSE.finditer(b) if m.end() >= self.first_min_chars), None)
+            sentence = next((m.end() for m in _sentence_ends(b)), None)
+            end = min((e for e in (clause, sentence) if e is not None), default=None)
+        else:
+            # later segments queue behind audio already playing: take every complete sentence
+            end = _last(m.end() for m in _sentence_ends(b))
+            if end is None and len(b) > self.max_chars:
+                end = _last(m.end() for m in _CLAUSE.finditer(b)) or b.rfind(" ")
+                end = end if end > 0 else None
+        if end is None:
             return None
-        s = None
-        for s in _sentence_ends(b):
-            pass
-        if s is not None:
-            self.buf = b[s.end() :]
-            return b[: s.end()]
-        if len(b) > self.max_chars:
-            c = None
-            for c in _CLAUSE.finditer(b):
-                pass
-            end = c.end() if c else b.rfind(" ")
-            if end > 0:
-                self.buf = b[end:]
-                return b[:end]
-        return None
+        self.buf = b[end:]
+        return b[:end]
 
     def flush(self) -> list[str]:
         seg = clean_for_speech(self.buf)

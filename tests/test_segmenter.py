@@ -1,0 +1,59 @@
+from app.segmenter import Segmenter, clean_for_speech
+
+
+def feed(text: str, step: int = 3) -> list[str]:
+    """Stream `text` in small deltas, like Claude does, then flush."""
+    seg = Segmenter()
+    out = []
+    for i in range(0, len(text), step):
+        out += seg.push(text[i : i + step])
+    return out + seg.flush()
+
+
+def test_first_segment_cut_early_at_clause():
+    segs = feed("Well, the weather in Paris tomorrow, as far as I know, will be sunny. Enjoy it! ")
+    assert segs[0] == "Well, the weather in Paris tomorrow,"
+    assert segs[1:] == ["as far as I know, will be sunny.", "Enjoy it!"]
+
+
+def test_first_segment_waits_for_enough_words_before_a_clause_break():
+    # "Yes," is too short to be worth a TTS round trip on its own
+    assert feed("Yes, that works fine for me. ")[0] == "Yes, that works fine for me."
+
+
+def test_streamed_sentences_are_emitted_as_they_end():
+    assert feed("Hi there. One. Two. Three. ") == ["Hi there.", "One.", "Two.", "Three."]
+
+
+def test_a_delta_with_several_sentences_is_cut_at_the_last_one():
+    seg = Segmenter()
+    seg.push("Hi there. ")
+    assert seg.push("One. Two. Three. Fo") == ["One. Two. Three."]
+    assert seg.flush() == ["Fo"]
+
+
+def test_abbreviations_and_initials_do_not_end_sentences():
+    segs = feed("Sure thing. Talk to Dr. Smith, e.g. tomorrow, or J. Doe. Bye. ")
+    assert "Talk to Dr. Smith, e.g. tomorrow, or J. Doe." in " ".join(segs)
+    assert not any(s.endswith("Dr.") or s.endswith("e.g.") for s in segs)
+
+
+def test_paragraph_break_ends_segment():
+    assert feed("First line here\nSecond line") == ["First line here", "Second line"]
+
+
+def test_long_run_without_sentence_end_is_split():
+    seg = Segmenter(max_chars=40)
+    seg.push("Done. ")
+    out = seg.push("one, two, three, four, five, six, seven, eight, nine, ten ")
+    assert out and all(len(s) <= 60 for s in out)
+
+
+def test_markdown_is_not_read_aloud():
+    assert clean_for_speech("## Steps\n- **Bold** and `code` [link](http://x.y)") == "Steps Bold and code link"
+    assert clean_for_speech("1. first\n2. second") == "first second"
+    assert clean_for_speech("```py\nprint(1)\n```after") == "after"
+
+
+def test_flush_empty():
+    assert Segmenter().flush() == []

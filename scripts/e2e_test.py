@@ -1,15 +1,18 @@
-"""Headless end-to-end test: acts like the browser. Streams a WAV as live mic audio (real-time
-paced), simulates the playback worklet's events, and prints each turn's metrics.
+"""Headless end-to-end test against a running server: acts like the browser. Streams a WAV as
+live mic audio (real-time paced), simulates the playback worklet's events, and prints each
+turn's metrics. Calls Claude for real, so each run costs a few cents.
 
 Usage:
-  uv run scripts/e2e_test.py --stt nemotron-3.5-streaming --tts kokoro-82m
-  uv run scripts/e2e_test.py --matrix            # every STT x one TTS, then every TTS x one STT
-  uv run scripts/e2e_test.py --barge-in          # second utterance while the reply is playing
+  uv run python scripts/probe_local.py tts      # once: synthesizes the test utterance
+  uv run python scripts/e2e_test.py --stt nemotron-3.5-streaming --tts kokoro-82m
+  uv run python scripts/e2e_test.py --matrix    # every STT x one TTS, then every TTS x one STT
+  uv run python scripts/e2e_test.py --barge-in  # second utterance while the reply is playing
 """
 
 import argparse
 import asyncio
 import json
+import os
 import struct
 import time
 from pathlib import Path
@@ -18,13 +21,17 @@ import numpy as np
 import soundfile as sf
 from websockets.asyncio.client import connect
 
-URL = "ws://127.0.0.1:8770/ws"
-WAV = Path("/Volumes/2TB Blue/claude-tmp/voice-streaming-test/probe/utterance_16k.wav")
+URL = f"ws://127.0.0.1:{os.environ.get('PORT', '8770')}/ws"
+PROBE_DIR = Path(os.environ.get("VST_PROBE_DIR", Path(__file__).resolve().parent.parent / "logs" / "probe"))
+WAV = PROBE_DIR / "utterance_16k.wav"
 
 
-async def run(stt: str, tts: str, model: str, reasoning: str, barge_in: bool = False, voice: str | None = None):
-    utt, sr = sf.read(WAV, dtype="float32")
-    assert sr == 16000
+async def run(
+    wav: Path, stt: str, tts: str, model: str, reasoning: str, barge_in: bool = False, voice: str | None = None
+):
+    utt, sr = sf.read(wav, dtype="float32")
+    if sr != 16000:
+        raise SystemExit(f"{wav}: expected 16 kHz, got {sr}")
     results = {"metrics": [], "errors": [], "finals": [], "texts": {}}
     async with connect(URL, max_size=None) as ws:
         cfg = {
@@ -38,11 +45,12 @@ async def run(stt: str, tts: str, model: str, reasoning: str, barge_in: bool = F
         ready = set()
         play = {}  # turn -> {"samples": n, "end": bool, "t_first": perf}
         done_turns = asyncio.Queue()
+        drains: set[asyncio.Task] = set()  # keep references so pending drains aren't garbage-collected
 
         async def reader():
             async for raw in ws:
                 if isinstance(raw, bytes):
-                    kind, turn = struct.unpack("<BI", raw[:5])
+                    _kind, turn = struct.unpack("<BI", raw[:5])
                     n = (len(raw) - 5) // 2
                     p = play.setdefault(turn, {"samples": 0, "end": False, "t_first": None, "stopped": False})
                     if p["stopped"]:
@@ -76,15 +84,35 @@ async def run(stt: str, tts: str, model: str, reasoning: str, barge_in: bool = F
                         el = time.perf_counter() - (p["t_first"] or time.perf_counter())
                         await asyncio.sleep(max(0, dur - el))
                         if not p["stopped"]:
-                            await ws.send(json.dumps({"type": "client_event", "event": "playback_drained", "turn": turn, "played_samples": p["samples"]}))
+                            await ws.send(
+                                json.dumps(
+                                    {
+                                        "type": "client_event",
+                                        "event": "playback_drained",
+                                        "turn": turn,
+                                        "played_samples": p["samples"],
+                                    }
+                                )
+                            )
 
-                    asyncio.create_task(drain())
+                    task = asyncio.create_task(drain())
+                    drains.add(task)
+                    task.add_done_callback(drains.discard)
                 elif t == "interrupt":
                     p = play.setdefault(m["turn"], {"samples": 0, "end": False, "t_first": None, "stopped": False})
                     p["stopped"] = True
                     played = int((time.perf_counter() - p["t_first"]) * 24000) if p["t_first"] else 0
                     played = min(played, p["samples"])
-                    await ws.send(json.dumps({"type": "client_event", "event": "playback_stopped", "turn": m["turn"], "played_samples": played}))
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "client_event",
+                                "event": "playback_stopped",
+                                "turn": m["turn"],
+                                "played_samples": played,
+                            }
+                        )
+                    )
                 elif t == "turn_metrics":
                     print(f"  [turn {m['turn']}] {m['outcome']} metrics={m['metrics']} heard={m.get('heard_text')!r}")
                     results["metrics"].append(m)
@@ -123,7 +151,10 @@ async def run(stt: str, tts: str, model: str, reasoning: str, barge_in: bool = F
         expected = 2 if barge_in else 1
         t_wait = time.perf_counter()
         final_outcomes = ("completed", "interrupted", "no_audio", "drain_timeout")
-        while sum(m["outcome"] in final_outcomes for m in results["metrics"]) < expected and time.perf_counter() - t_wait < 60:
+        while (
+            sum(m["outcome"] in final_outcomes for m in results["metrics"]) < expected
+            and time.perf_counter() - t_wait < 60
+        ):
             await stream(np.zeros(3200, np.float32))
         await ws.send(json.dumps({"type": "stop"}))
         await asyncio.sleep(0.3)
@@ -139,18 +170,39 @@ async def main():
     ap.add_argument("--reasoning", default="off")
     ap.add_argument("--matrix", action="store_true")
     ap.add_argument("--barge-in", action="store_true")
+    ap.add_argument("--wav", type=Path, default=WAV, help="16 kHz mono utterance (default: %(default)s)")
     a = ap.parse_args()
     combos = [(a.stt, a.tts)]
     if a.matrix:
-        stts = ["deepgram-nova-3", "nemotron-3.5-streaming", "parakeet-tdt-0.6b-v3", "cohere-transcribe-2-nano", "cohere-transcribe-2-full", "qwen3-asr-0.6b", "qwen3-asr-1.7b", "whisper-large-v3-turbo"]
+        stts = [
+            "deepgram-nova-3",
+            "nemotron-3.5-streaming",
+            "parakeet-tdt-0.6b-v3",
+            "cohere-transcribe-2-nano",
+            "cohere-transcribe-2-full",
+            "qwen3-asr-0.6b",
+            "qwen3-asr-1.7b",
+            "whisper-large-v3-turbo",
+        ]
         ttss = ["deepgram-aura-2", "kokoro-82m", "qwen3-tts-1.7b"]
         combos = [(s, "kokoro-82m") for s in stts] + [("nemotron-3.5-streaming", t) for t in ttss if t != "kokoro-82m"]
     summary = []
     for stt, tts in combos:
         print(f"=== STT={stt} TTS={tts} LLM={a.model}/{a.reasoning}")
-        r = await run(stt, tts, a.model, a.reasoning, a.barge_in)
+        r = await run(a.wav, stt, tts, a.model, a.reasoning, a.barge_in)
         for m in r["metrics"]:
-            summary.append((stt, tts, m["turn"], m["outcome"], m["metrics"].get("voice_to_voice_ms"), m["metrics"].get("stt_finalize_ms"), m["metrics"].get("llm_ttft_ms"), m["metrics"].get("tts_first_audio_ms")))
+            summary.append(
+                (
+                    stt,
+                    tts,
+                    m["turn"],
+                    m["outcome"],
+                    m["metrics"].get("voice_to_voice_ms"),
+                    m["metrics"].get("stt_finalize_ms"),
+                    m["metrics"].get("llm_ttft_ms"),
+                    m["metrics"].get("tts_first_audio_ms"),
+                )
+            )
         print("  log:", r.get("log"))
     print("\nSTT | TTS | turn | outcome | v2v | stt_final | ttft | tts_first")
     for row in summary:

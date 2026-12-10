@@ -25,7 +25,13 @@ def _cb(phase, info):
         _start = None
         if ms >= PAUSE_LOG_MS:
             for log in list(_logs):
-                log.log("gc_pause", ms=round(ms, 1), generation=info.get("generation"), collected=info.get("collected"), frozen=gc.get_freeze_count())
+                log.log(
+                    "gc_pause",
+                    ms=round(ms, 1),
+                    generation=info.get("generation"),
+                    collected=info.get("collected"),
+                    frozen=gc.get_freeze_count(),
+                )
 
 
 gc.callbacks.append(_cb)

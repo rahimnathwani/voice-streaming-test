@@ -60,8 +60,7 @@ class PlayerProcessor extends AudioWorkletProcessor {
     this.started = false;
     this.starved = false;
     this.starvedAt = 0;
-    this.cleared = new Set();
-    this.frame = 0;
+    this.cleared = new Set(); // turns stopped by a barge-in: late chunks for them are dropped
     this.port.onmessage = (e) => this.onMsg(e.data);
   }
 
@@ -85,6 +84,7 @@ class PlayerProcessor extends AudioWorkletProcessor {
       if (m.turn === this.turn && this.started && this.queue.length === 0) this.drained();
     } else if (m.type === "clear") {
       this.cleared.add(m.turn);
+      if (this.cleared.size > 32) this.cleared.delete(this.cleared.values().next().value);
       const wasCurrent = m.turn === this.turn;
       const played = wasCurrent ? this.played : 0;
       if (wasCurrent) this.reset(-1);
@@ -100,7 +100,6 @@ class PlayerProcessor extends AudioWorkletProcessor {
 
   process(_inputs, outputs) {
     const out = outputs[0][0];
-    this.frame++;
     let i = 0;
     while (i < out.length && this.queue.length) {
       const head = this.queue[0];

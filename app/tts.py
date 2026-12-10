@@ -7,14 +7,15 @@ produces them, and reads (segment_index, float32 audio @ 24 kHz) chunks back as 
 import asyncio
 import json
 import time
+from typing import Protocol
 from urllib.parse import urlencode
 
 import numpy as np
 
 from . import mlxworker
+from .audio import OUT_SR, from_pcm16
 from .eventlog import EventLog
 
-OUT_SR = 24000
 _MODEL_CACHE: dict[str, object] = {}
 
 
@@ -46,8 +47,14 @@ def _next_audio(gen):
     return audio
 
 
+class TTSEngine(Protocol):
+    async def load(self) -> None: ...  # connect or load + warm up the model
+    def open(self, turn: int) -> "TTSStream": ...
+    async def close(self) -> None: ...
+
+
 class TTSStream:
-    """Base: segments in, (seg_idx, audio) out. Subclasses implement _run / cancel."""
+    """Base: segments in via push()/end(), (seg_idx, audio) out via chunks()."""
 
     def __init__(self, log: EventLog, turn: int):
         self.log, self.turn = log, turn
@@ -85,20 +92,36 @@ class LocalTTS:
             load_ms = (time.perf_counter() - t0) * 1000
             t1 = time.perf_counter()
             # several lengths, so first-call kernel compilation for common shapes happens now
-            for text in ("Hi!", "Sure, I can help with that.", "Hello, this is a slightly longer warm up sentence for the speech model."):
+            for text in (
+                "Hi!",
+                "Sure, I can help with that.",
+                "Hello, this is a slightly longer warm up sentence for the speech model.",
+            ):
                 for _ in self._generate(m, text):
                     pass
             return m, fresh, load_ms, (time.perf_counter() - t1) * 1000
 
         (self.model, fresh, load_ms, warm_ms), st = await mlxworker.run(_load)
-        self.log.log("model_load", kind="tts", engine=self.spec["id"], repo=self.spec["repo"], voice=self.voice, fresh=fresh, load_ms=round(load_ms), warmup_ms=round(warm_ms), queue_wait_ms=round(st.wait_ms))
+        self.log.log(
+            "model_load",
+            kind="tts",
+            engine=self.spec["id"],
+            repo=self.spec["repo"],
+            voice=self.voice,
+            fresh=fresh,
+            load_ms=round(load_ms),
+            warmup_ms=round(warm_ms),
+            queue_wait_ms=round(st.wait_ms),
+        )
 
     def _generate(self, model, text: str):
         kind = self.spec["kind"]
         if kind == "kokoro":
             return model.generate(text, voice=self.voice, speed=1.0, lang_code="a", split_pattern=r"\n+")
         if kind == "qwen3":
-            interval = float(self.opts.get("streaming_interval") or self.spec["options"]["streaming_interval"]["default"])
+            interval = float(
+                self.opts.get("streaming_interval") or self.spec["options"]["streaming_interval"]["default"]
+            )
             return model.generate(text, voice=self.voice, lang_code="english", stream=True, streaming_interval=interval)
         raise ValueError(kind)
 
@@ -180,13 +203,15 @@ class DeepgramTTS:
         self.spec, self.voice, self.opts, self.key, self.log = spec, voice, opts, api_key, log
         self.ws = None
         self.reader = None
-        self.stream: "DeepgramTTSStream | None" = None
+        self.stream: DeepgramTTSStream | None = None
         self.flush_times: list[float] = []
         self._lock = asyncio.Lock()
         self.clearing = False
 
     def url(self):
-        return "wss://api.deepgram.com/v1/speak?" + urlencode({"model": self.voice, "encoding": "linear16", "sample_rate": OUT_SR})
+        return "wss://api.deepgram.com/v1/speak?" + urlencode(
+            {"model": self.voice, "encoding": "linear16", "sample_rate": OUT_SR}
+        )
 
     async def load(self):
         await self.ensure_connected()
@@ -198,9 +223,17 @@ class DeepgramTTS:
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
             t0 = time.perf_counter()
-            self.ws = await connect(self.url(), additional_headers={"Authorization": f"Token {self.key}"}, max_size=None)
+            self.ws = await connect(
+                self.url(), additional_headers={"Authorization": f"Token {self.key}"}, max_size=None
+            )
             rid = self.ws.response.headers.get("dg-request-id") if self.ws.response else None
-            self.log.log("tts_connect", provider="deepgram", url=self.url(), connect_ms=round((time.perf_counter() - t0) * 1000, 1), request_id=rid)
+            self.log.log(
+                "tts_connect",
+                provider="deepgram",
+                url=self.url(),
+                connect_ms=round((time.perf_counter() - t0) * 1000, 1),
+                request_id=rid,
+            )
             self.reader = asyncio.create_task(self._read(self.ws))
 
     async def _read(self, ws):
@@ -216,7 +249,7 @@ class DeepgramTTS:
                         leftover, data = data[-1:], data[:-1]
                     else:
                         leftover = b""
-                    audio = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+                    audio = from_pcm16(data)
                     s.on_audio(audio)
                     continue
                 msg = json.loads(raw)
@@ -231,7 +264,12 @@ class DeepgramTTS:
         except Exception as e:  # noqa: BLE001
             self.log.error("tts_ws_closed", e, provider="deepgram")
         finally:
-            self.log.log("tts_ws_end", provider="deepgram", close_code=getattr(ws, "close_code", None), close_reason=getattr(ws, "close_reason", None))
+            self.log.log(
+                "tts_ws_end",
+                provider="deepgram",
+                close_code=getattr(ws, "close_code", None),
+                close_reason=getattr(ws, "close_reason", None),
+            )
             if self.stream:
                 self.stream.out.put_nowait(None)
 
@@ -266,6 +304,7 @@ class DeepgramTTSStream(TTSStream):
         self.pushed: list[tuple[int, str, float]] = []  # (idx, text, submit_time)
         self.flushed = 0
         self.ended = False
+        self.done_sent = False
         self.first_audio_logged: set[int] = set()
         self.seg_samples: dict[int, int] = {}
         self.sendq: asyncio.Queue = asyncio.Queue()
@@ -291,7 +330,7 @@ class DeepgramTTSStream(TTSStream):
     def end(self):
         self.ended = True
         self.sendq.put_nowait(None)
-        self._maybe_done()
+        self.sender.add_done_callback(lambda _: self._maybe_done())
 
     def _current(self):
         return self.pushed[self.flushed] if self.flushed < len(self.pushed) else None
@@ -303,7 +342,12 @@ class DeepgramTTSStream(TTSStream):
         idx, _, t_sub = cur
         if idx not in self.first_audio_logged:
             self.first_audio_logged.add(idx)
-            self.log.log("tts_first_audio", turn=self.turn, seg=idx, ms_since_submit=round((time.perf_counter() - t_sub) * 1000, 1))
+            self.log.log(
+                "tts_first_audio",
+                turn=self.turn,
+                seg=idx,
+                ms_since_submit=round((time.perf_counter() - t_sub) * 1000, 1),
+            )
         self.seg_samples[idx] = self.seg_samples.get(idx, 0) + len(audio)
         self.out.put_nowait((idx, audio))
 
@@ -312,16 +356,28 @@ class DeepgramTTSStream(TTSStream):
         if cur is not None:
             idx, text, t_sub = cur
             n = self.seg_samples.get(idx, 0)
-            self.log.log("tts_segment_done", turn=self.turn, seg=idx, engine="deepgram-aura-2", voice=self.eng.voice, chars=len(text), audio_ms=round(n / OUT_SR * 1000), total_ms=round((time.perf_counter() - t_sub) * 1000))
+            self.log.log(
+                "tts_segment_done",
+                turn=self.turn,
+                seg=idx,
+                engine="deepgram-aura-2",
+                voice=self.eng.voice,
+                chars=len(text),
+                audio_ms=round(n / OUT_SR * 1000),
+                total_ms=round((time.perf_counter() - t_sub) * 1000),
+            )
         self.flushed += 1
         self._maybe_done()
 
     def _maybe_done(self):
-        if self.ended and self.sender.done() and self.flushed >= len(self.pushed):
+        """End of stream once every pushed segment has been sent and flushed."""
+        if not self.ended or self.done_sent:
+            return
+        if not self.sender.done():
+            return  # called again from the sender's done callback (set in end())
+        if self.flushed >= len(self.pushed):
+            self.done_sent = True
             self.out.put_nowait(None)
-        elif self.ended and not self.sender.done():
-            # sender still draining; check again when it finishes
-            self.sender.add_done_callback(lambda _: self._maybe_done())
 
     async def cancel(self):
         if self.cancelled:
@@ -337,7 +393,7 @@ class DeepgramTTSStream(TTSStream):
         self.out.put_nowait(None)
 
 
-def make_tts(spec: dict, voice: str, opts: dict, keys: dict, log: EventLog):
+def make_tts(spec: dict, voice: str, opts: dict, keys: dict, log: EventLog) -> TTSEngine:
     if spec["kind"] == "deepgram":
         return DeepgramTTS(spec, voice, opts, keys["DEEPGRAM_API_KEY"], log)
     return LocalTTS(spec, voice, opts, log)

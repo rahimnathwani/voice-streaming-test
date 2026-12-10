@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from .audio import MIC_SR
+
 FRAME = 512
-SR = 16000
-FRAME_MS = 1000 * FRAME / SR  # 32 ms
+FRAME_MS = 1000 * FRAME / MIC_SR  # 32 ms
 
 
 class SileroOnnx:
@@ -31,14 +32,16 @@ class SileroOnnx:
         if SileroOnnx._session is None:
             so = ort.SessionOptions()
             so.intra_op_num_threads = 1
-            SileroOnnx._session = ort.InferenceSession(hf_hub_download(self.REPO, self.FILE), so, providers=["CPUExecutionProvider"])
+            SileroOnnx._session = ort.InferenceSession(
+                hf_hub_download(self.REPO, self.FILE), so, providers=["CPUExecutionProvider"]
+            )
         self.sess = SileroOnnx._session
         self.reset()
 
     def reset(self):
         self.state = np.zeros((2, 1, 128), np.float32)
         self.ctx = np.zeros(64, np.float32)
-        self.sr = np.array(SR, dtype=np.int64)
+        self.sr = np.array(MIC_SR, dtype=np.int64)
 
     def prob(self, frame: np.ndarray) -> float:
         x = np.concatenate([self.ctx, frame.astype(np.float32)])[None, :]
@@ -66,28 +69,38 @@ class SmartTurnOnnx:
         so.intra_op_num_threads = 2
         self.sess = ort.InferenceSession(hf_hub_download(self.REPO, self.FILE), so, providers=["CPUExecutionProvider"])
         self.fe = WhisperFeatureExtractor(chunk_length=8)
-        self.predict(np.zeros(SR, np.float32))  # warm-up
+        self.predict(np.zeros(MIC_SR, np.float32))  # warm-up
 
     def predict(self, audio: np.ndarray) -> float:
-        n = 8 * SR
+        n = 8 * MIC_SR
         x = audio[-n:].astype(np.float32)
         if len(x) < n:
             x = np.pad(x, (n - len(x), 0))
-        f = self.fe(x, sampling_rate=SR, return_tensors="np", padding="max_length", max_length=n, truncation=True, do_normalize=True).input_features.astype(np.float32)
+        f = self.fe(
+            x,
+            sampling_rate=MIC_SR,
+            return_tensors="np",
+            padding="max_length",
+            max_length=n,
+            truncation=True,
+            do_normalize=True,
+        ).input_features.astype(np.float32)
         out = self.sess.run(None, {"input_features": f})
         return float(np.asarray(out[0]).reshape(-1)[0])
 
 
 @dataclass
 class TurnParams:
-    vad_threshold: float = 0.5
-    min_speech_ms: int = 128
-    pause_ms: int = 224
+    """Turn-taking knobs; the defaults are what the UI starts with."""
+
+    vad_threshold: float = 0.5  # speech probability to count a frame as speech
+    min_speech_ms: int = 128  # speech needed to open a user turn
+    pause_ms: int = 224  # silence before asking Smart Turn whether the turn is over
     smart_turn_threshold: float = 0.5
-    max_silence_ms: int = 1600
-    barge_in_threshold: float = 0.7
-    barge_in_ms: int = 288
-    preroll_ms: int = 320
+    max_silence_ms: int = 1600  # end the turn regardless after this much silence
+    barge_in_threshold: float = 0.7  # stricter VAD threshold while the assistant talks (echo safety)
+    barge_in_ms: int = 288  # speech needed to interrupt the assistant
+    preroll_ms: int = 320  # audio before the detected speech onset that is sent to STT
 
     @classmethod
     def from_dict(cls, d: dict) -> "TurnParams":

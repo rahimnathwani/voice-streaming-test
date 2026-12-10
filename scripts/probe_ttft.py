@@ -39,7 +39,8 @@ def find_request(session: str | None, turn: int | None) -> dict:
     if session:
         files = [f for f in files if session in f.name]
     for f in files:
-        reqs = [json.loads(line) for line in open(f) if '"ev": "llm_request"' in line]
+        with open(f) as fh:
+            reqs = [json.loads(line) for line in fh if '"ev": "llm_request"' in line]
         if turn is not None:
             reqs = [r for r in reqs if r["turn"] == turn]
         if reqs:
@@ -62,7 +63,11 @@ def arm_params(base: dict, model: str, cache: bool) -> dict:
 async def one(client, params: dict, fallback: bool) -> dict:
     t0 = time.perf_counter()
     marks = {}
-    cm = client.beta.messages.stream(betas=[FALLBACK_BETA], fallbacks="default", **params) if fallback else client.messages.stream(**params)
+    cm = (
+        client.beta.messages.stream(betas=[FALLBACK_BETA], fallbacks="default", **params)
+        if fallback
+        else client.messages.stream(**params)
+    )
     async with cm as s:
         marks["headers"] = time.perf_counter()
         rid = s.response.headers.get("request-id")
@@ -110,7 +115,7 @@ async def main():
     out = out_dir / f"ttft_{datetime.now():%Y%m%d-%H%M%S}.jsonl"
 
     # warm the connection and the cache (not measured)
-    for name, model, cache, fb in arms[:1] + ([("haiku cache", "claude-haiku-5-5", True, False)] if a.haiku else []):
+    for _, model, _, fb in arms[:1] + ([("haiku cache", "claude-haiku-5-5", True, False)] if a.haiku else []):
         await one(client, arm_params(base, model, True), fb)
 
     res: dict[str, list[dict]] = {}
@@ -126,7 +131,14 @@ async def main():
                 f.write(json.dumps(r) + "\n")
                 f.flush()
                 res.setdefault(name, []).append(r)
-                print(f"  r{i} {name:26} " + (f"ttft={r['ttft_ms']:5} hdr={r['headers_ms']:5} cache_read={r['cache_read']}" if "error" not in r else r["error"][:120]))
+                print(
+                    f"  r{i} {name:26} "
+                    + (
+                        f"ttft={r['ttft_ms']:5} hdr={r['headers_ms']:5} cache_read={r['cache_read']}"
+                        if "error" not in r
+                        else r["error"][:120]
+                    )
+                )
                 await asyncio.sleep(0.5)
 
     print(f"\n{'arm':26} {'n':>3} {'median':>7} {'p90':>6} {'min':>6} {'max':>6}  cache_read")
@@ -134,7 +146,7 @@ async def main():
         t = sorted(r["ttft_ms"] for r in rs if "error" not in r)
         if not t:
             continue
-        p90 = t[min(len(t) - 1, int(round(0.9 * (len(t) - 1))))]
+        p90 = t[min(len(t) - 1, round(0.9 * (len(t) - 1)))]
         cr = sorted({r["cache_read"] for r in rs if "error" not in r})
         print(f"{name:26} {len(t):3} {statistics.median(t):7.0f} {p90:6} {t[0]:6} {t[-1]:6}  {cr}")
     print(f"\nraw: {out}")

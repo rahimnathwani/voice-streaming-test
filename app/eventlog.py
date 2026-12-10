@@ -28,6 +28,8 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from .audio import MIC_SR
+
 ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = Path(os.environ.get("VST_LOG_DIR", ROOT / "logs" / "sessions"))
 # internal SSD on purpose: live audio must not go to a slow (e.g. spinning) disk
@@ -111,13 +113,15 @@ class EventLog:
         self._writer.join(timeout=30)
 
     def _write_loop(self):
-        f = open(self.path, "a")
-        mic = sf.SoundFile(self.rec_dir / "mic.wav", "w", samplerate=16000, channels=1, subtype="PCM_16")
-        try:
+        mic_path = self.rec_dir / "mic.wav"
+        with (
+            open(self.path, "a") as f,
+            sf.SoundFile(mic_path, "w", samplerate=MIC_SR, channels=1, subtype="PCM_16") as mic,
+        ):
             while True:
                 kind, item = self._q.get()
                 if kind == "stop":
-                    break
+                    return
                 t0 = time.perf_counter()
                 try:
                     if kind == "line":
@@ -134,9 +138,6 @@ class EventLog:
                 ms = (time.perf_counter() - t0) * 1000
                 if ms > STALL_MS:
                     f.write(self._record("disk_stall", None, {"op": kind, "ms": round(ms), "queued": self._q.qsize()}))
-        finally:
-            mic.close()
-            f.close()
 
 
 def environment_info() -> dict:
@@ -151,8 +152,16 @@ def environment_info() -> dict:
     try:
         import subprocess
 
-        chip = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+        chip = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True
+        ).stdout.strip()
         mem = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout.strip())
     except Exception:  # noqa: BLE001
         chip, mem = None, None
-    return {"python": platform.python_version(), "os": platform.platform(), "chip": chip, "mem_bytes": mem, "packages": vers}
+    return {
+        "python": platform.python_version(),
+        "os": platform.platform(),
+        "chip": chip,
+        "mem_bytes": mem,
+        "packages": vers,
+    }

@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import catalog
+from .llm import DEFAULT_SYSTEM
 from .session import Session, load_shared_models
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -39,8 +40,6 @@ async def index():
 
 @app.get("/api/catalog")
 async def get_catalog():
-    from .llm import DEFAULT_SYSTEM
-
     return JSONResponse({**catalog.public_catalog(), "default_system_prompt": DEFAULT_SYSTEM})
 
 
