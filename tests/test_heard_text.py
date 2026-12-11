@@ -1,4 +1,4 @@
-from app.session import heard_text
+from app.transcript import heard_text
 
 SEGS = [(0, "Sure, here is"), (1, "the answer you wanted today.")]
 STARTS = {0: 0, 1: 1000}

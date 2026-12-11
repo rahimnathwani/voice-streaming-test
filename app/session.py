@@ -22,39 +22,22 @@ import numpy as np
 from fastapi import WebSocket, WebSocketDisconnect
 
 from . import catalog, gcmon, sysmon
-from .audio import MIC_SR, OUT_SR, from_pcm16, to_pcm16
+from .audio import MIC_SR, OUT_SR, to_pcm16
 from .eventlog import EventLog, environment_info
 from .llm import DEFAULT_SYSTEM, Claude, build_params
 from .metrics import ms, turn_metrics
 from .micframes import Frame, MicFrames
 from .segmenter import Segmenter
 from .stt import STTEngine, STTTurn, make_stt
+from .transcript import heard_text, join_transcripts
 from .tts import TTSEngine, TTSStream, make_tts
-from .turn import FRAME_MS, SileroOnnx, SmartTurnOnnx, TurnParams, VadTracker
+from .turn import FRAME_MS, SileroOnnx, TurnParams, VadTracker, get_smart_turn, load_shared_models
 
 AUDIO_KIND_TTS = 1  # first byte of every binary frame sent to the browser
 # Talking over the last ~0.3 s of a finished reply (usually trailing silence) is not an interruption.
 FULLY_HEARD_TAIL_S = 0.3
 # what sending to a closed browser WebSocket raises (Starlette/uvicorn)
 _GONE = (WebSocketDisconnect, RuntimeError, ConnectionError)
-
-# Process-wide Smart Turn model (stateless). Silero VAD is per session (recurrent state).
-_SMART: SmartTurnOnnx | None = None
-
-
-async def load_shared_models(log: EventLog | None = None):
-    global _SMART
-    if _SMART is None:
-        t0 = time.perf_counter()
-        _SMART = await asyncio.to_thread(SmartTurnOnnx)
-        SileroOnnx.load_session()
-        if log:
-            log.log(
-                "model_load",
-                kind="turn_taking",
-                repo=[SmartTurnOnnx.REPO, SileroOnnx.REPO],
-                load_ms=round((time.perf_counter() - t0) * 1000),
-            )
 
 
 @dataclass
@@ -98,6 +81,13 @@ class Response:
     drain_timer: asyncio.Task | None = None
     drained_early: int | None = None  # playback_drained arrived before generation_done was set
     tts_failed: bool = False  # synthesis stopped partway: only the audio already sent is spoken
+    llm_failed: bool = False
+
+
+def _config_label(cfg: dict) -> str:
+    llm = cfg.get("llm") or {}
+    model = (llm.get("model") or "").removeprefix("claude-")
+    return f"{model}/{llm.get('reasoning')} · {(cfg.get('stt') or {}).get('id')} · {(cfg.get('tts') or {}).get('id')}"
 
 
 class Session:
@@ -129,10 +119,12 @@ class Session:
         self.sysmon_task: asyncio.Task | None = None
         self.warned_no_stt = False
         self.finishing: set[asyncio.Task] = set()
+        self._finishing_turns: dict[int, asyncio.Task] = {}
+        self._last_finish: asyncio.Task | None = None
         self.cleanup: asyncio.Task | None = None  # background interrupt/cancel of the previous reply
         self.state = "idle"
         self.config_lock = asyncio.Lock()
-        self.lifecycle_lock = asyncio.Lock()  # start() and stop() never interleave
+        self.lifecycle_lock = asyncio.Lock()  # start(), stop(), and reset_conversation() never interleave
         self.log.log("session_start", env=environment_info(), catalog=catalog.public_catalog())
 
     # ------------------------------------------------------------------ io helpers
@@ -163,34 +155,71 @@ class Session:
             llm = cfg.get("llm") or {}
             model = llm.get("model")
             reasoning = llm.get("reasoning")
-            if model not in catalog.LLM_BY_ID:
+            llm_spec = catalog.LLM_BY_ID.get(model)
+            if llm_spec is None:
                 return await self.send({"type": "error", "message": "Choose a Claude model."})
-            if reasoning not in catalog.LLM_BY_ID[model]["reasoning"]:
+            if reasoning not in llm_spec.reasoning:
                 return await self.send({"type": "error", "message": f"Choose a reasoning level valid for {model}."})
-            self.params = TurnParams.from_dict(cfg.get("turn") or {})
+            try:
+                params = TurnParams.from_dict(cfg.get("turn") or {})
+            except ValueError as e:
+                return await self.send({"type": "error", "message": str(e)})
+
+            stt_cfg = cfg.get("stt") or {}
+            stt_spec = None
+            if "id" in stt_cfg:
+                stt_id = stt_cfg.get("id")
+                stt_spec = catalog.STT_BY_ID.get(stt_id)
+                if stt_spec is None:
+                    return await self.send({"type": "error", "message": f"Unknown speech-to-text engine: {stt_id!r}."})
+
+            tts_cfg = cfg.get("tts") or {}
+            tts_spec = None
+            voice = None
+            if "id" in tts_cfg:
+                tts_id = tts_cfg.get("id")
+                tts_spec = catalog.TTS_BY_ID.get(tts_id)
+                if tts_spec is None:
+                    return await self.send({"type": "error", "message": f"Unknown text-to-speech engine: {tts_id!r}."})
+                raw_voice = tts_cfg.get("voice")
+                if raw_voice:
+                    if raw_voice not in tts_spec.voice_ids:
+                        return await self.send(
+                            {"type": "error", "message": f"Unknown voice {raw_voice!r} for {tts_id}."}
+                        )
+                    voice = raw_voice
+                else:
+                    voice = tts_spec.default_voice
+
+            self.params = params
             self.tracker.params = self.params
             self.cfg = cfg
             await self.send({"type": "config_ok"})
 
-            stt_cfg = cfg.get("stt") or {}
-            spec = catalog.STT_BY_ID.get(stt_cfg.get("id"))
-            key = json.dumps([stt_cfg.get("id"), stt_cfg.get("options")], sort_keys=True)
-            if spec and key != self.stt_key:
-                await self._swap(
-                    "stt", spec, key, lambda: make_stt(spec, stt_cfg.get("options") or {}, self.keys, self.log)
-                )
+            if stt_spec is not None:
+                key = json.dumps([stt_spec.id, stt_cfg.get("options")], sort_keys=True)
+                if key != self.stt_key:
+                    await self._swap(
+                        "stt",
+                        stt_spec.id,
+                        key,
+                        lambda: make_stt(stt_spec, stt_cfg.get("options") or {}, self.keys, self.log),
+                    )
 
-            tts_cfg = cfg.get("tts") or {}
-            spec = catalog.TTS_BY_ID.get(tts_cfg.get("id"))
-            key = json.dumps([tts_cfg.get("id"), tts_cfg.get("voice"), tts_cfg.get("options")], sort_keys=True)
-            if spec and key != self.tts_key:
-                voice = tts_cfg.get("voice") or spec["voices"][0][0]
-                opts = tts_cfg.get("options") or {}
-                await self._swap("tts", spec, key, lambda: make_tts(spec, voice, opts, self.keys, self.log))
+            if tts_spec is not None:
+                key = json.dumps([tts_spec.id, voice, tts_cfg.get("options")], sort_keys=True)
+                if key != self.tts_key:
+                    opts = tts_cfg.get("options") or {}
+                    await self._swap(
+                        "tts",
+                        tts_spec.id,
+                        key,
+                        lambda: make_tts(tts_spec, voice, opts, self.keys, self.log),
+                    )
 
-    async def _swap(self, kind: str, spec: dict, key: str, make):
+    async def _swap(self, kind: str, engine_id: str, key: str, make):
         """Replace the STT or TTS engine. The old one is closed first, so a failed load leaves none."""
-        status = {"type": "model_status", "kind": kind, "id": spec["id"]}
+        status = {"type": "model_status", "kind": kind, "id": engine_id}
         await self.send({**status, "status": "loading"})
         t0 = time.perf_counter()
         old = getattr(self, kind)
@@ -202,12 +231,12 @@ class Session:
             eng = make()
             await eng.load()
         except Exception as e:  # noqa: BLE001
-            self.log.error("model_load_error", e, kind=kind, engine=spec["id"])
+            self.log.error("model_load_error", e, kind=kind, engine=engine_id)
             await self.send({**status, "status": "error", "message": repr(e)})
             return
         setattr(self, kind, eng)
         setattr(self, f"{kind}_key", key)
-        gcmon.freeze(self.log, f"{kind} {spec['id']}")
+        gcmon.freeze(self.log, f"{kind} {engine_id}")
         await self.send({**status, "status": "ready", "ms": round((time.perf_counter() - t0) * 1000)})
 
     # ------------------------------------------------------------------ lifecycle
@@ -225,6 +254,8 @@ class Session:
         await load_shared_models(self.log)
         self.vad = SileroOnnx()
         self.tracker = VadTracker(self.params)
+        self.mic.reset()
+        self.prev_turn_last_voiced = -1
         self.audio_q = asyncio.Queue()  # drop audio that arrived while stopped
         self.running = True
         self.audio_task = asyncio.create_task(self._audio_loop())
@@ -241,6 +272,7 @@ class Session:
         for t in list(self.finishing):  # a turn still being transcribed must not start a reply
             t.cancel()
         await asyncio.gather(*self.finishing, return_exceptions=True)
+        self._last_finish = None
         if self.cleanup is not None:  # an interrupted reply's heard text still goes into history
             await asyncio.gather(self.cleanup, return_exceptions=True)
         await self._cancel_response("stopped")
@@ -252,11 +284,22 @@ class Session:
         await self.set_state("idle")
 
     async def reset_conversation(self):
-        await self._cancel_response("reset")
-        self.messages = []
-        self.log.log("conversation_reset")
-        await self.send({"type": "conversation_reset"})
-        if self.user_turn is None:
+        async with self.lifecycle_lock:
+            for t in list(self.finishing):
+                t.cancel()
+            await asyncio.gather(*self.finishing, return_exceptions=True)
+            self._last_finish = None
+            if self.user_turn is not None:
+                await self.user_turn.stt.cancel()
+                self.user_turn = None
+            self.tracker = VadTracker(self.params)
+            self.prev_turn_last_voiced = -1
+            if self.cleanup is not None:
+                await asyncio.gather(self.cleanup, return_exceptions=True)
+            await self._cancel_response("reset")
+            self.messages = []
+            self.log.log("conversation_reset")
+            await self.send({"type": "conversation_reset"})
             await self.set_state("listening" if self.running else "idle")
 
     async def close(self):
@@ -269,16 +312,22 @@ class Session:
                 except Exception as e:  # noqa: BLE001 - one engine failing to close must not stop the other
                     self.log.error("engine_close_error", e)
         self.log.log("session_end")
+        gcmon.unwatch(self.log)
         await asyncio.to_thread(self.log.close)
 
     # ------------------------------------------------------------------ mic path
     def on_mic(self, data: bytes):
+        if not data:
+            return
+        if len(data) % 2 != 0:
+            self.log.log("mic_odd_bytes", bytes=len(data))
+            return
         start = self.log.mic_samples  # index of this packet's first sample in mic.wav
         pcm16 = np.frombuffer(data, dtype="<i2")
         self.log.mic_write(pcm16)
         self.mic.arrived(self.log.mic_samples)
         if self.running:
-            self.audio_q.put_nowait((start, from_pcm16(data)))
+            self.audio_q.put_nowait((start, pcm16.astype(np.float32) / 32768.0))
 
     async def _audio_loop(self):
         try:
@@ -319,7 +368,7 @@ class Session:
         if ut is None:
             need = self.params.barge_in_ms if active else self.params.min_speech_ms
             if self.tracker.speech_run_ms >= need:
-                await self._open_user_turn(f.end_sample, active)
+                await self._open_user_turn(f, active)
             return
 
         await self._feed(ut, f.samples)
@@ -334,7 +383,9 @@ class Session:
             ut.smart_checked = True
             audio = np.concatenate(ut.audio)
             t0 = time.perf_counter()
-            prob_done = await asyncio.to_thread(_SMART.predict, audio)
+            prob_done = await asyncio.to_thread(get_smart_turn().predict, audio)
+            if self.user_turn is not ut:
+                return
             call = {
                 "silence_ms": round(ut.silence_ms),
                 "p": round(prob_done, 4),
@@ -348,7 +399,7 @@ class Session:
         elif ut.silence_ms >= self.params.max_silence_ms:
             await self._close_user_turn("max_silence")
 
-    async def _open_user_turn(self, end_sample: int, assistant_active: bool):
+    async def _open_user_turn(self, f: Frame, assistant_active: bool):
         if self.stt is None:
             if not self.warned_no_stt:
                 self.warned_no_stt = True
@@ -359,19 +410,22 @@ class Session:
         if assistant_active and r is not None:
             # in the background: the mic/VAD loop must never wait on stopping the old reply
             r.stopping = True
-            self._start_cleanup(self._interrupt(r) if r.audible else self._cancel_response("turn_resumed"), r.n)
+            self._start_cleanup(
+                self._interrupt(r) if r.audible else self._cancel_response("turn_resumed", target=r), r.n
+            )
         self.turn_n += 1
         self.log.turn = self.turn_n
+        end_sample = f.end_sample
         speech_run = self.tracker.speech_run_ms
         onset_sample = end_sample - int(speech_run / 1000 * MIC_SR)
         pre = int(self.params.preroll_ms / 1000 * MIC_SR)
-        frames = self.mic.recent(onset_sample - pre)
+        frames = self.mic.recent(onset_sample - pre, until_sample=end_sample)
         ut = UserTurn(
             n=self.turn_n,
             stt=None,
             started_perf=time.perf_counter(),
             stt_cfg=self.cfg["stt"],
-            last_voiced_perf=time.perf_counter(),
+            last_voiced_perf=f.arrival,
             last_voiced_sample=end_sample,
             preroll_overlaps_previous=onset_sample - pre < self.prev_turn_last_voiced,
         )
@@ -403,8 +457,8 @@ class Session:
         )
         await self.set_state("user_speaking")
         await self.send({"type": "user_turn_open", "turn": ut.n})
-        for f in frames:
-            await self._feed(ut, f)
+        for frame_samples in frames:
+            await self._feed(ut, frame_samples)
 
     async def _feed(self, ut: UserTurn, frame: np.ndarray):
         """STT errors (e.g. a dropped Deepgram socket) cost this turn's transcript, never turn-taking."""
@@ -431,7 +485,9 @@ class Session:
                 self.log.error("cleanup_error", e, turn=turn)
             self.log.log("cleanup_done", turn=turn, ms=round((time.perf_counter() - t0) * 1000))
 
-        self.cleanup = asyncio.create_task(run())
+        task = asyncio.create_task(run())
+        self.cleanup = task
+        task.add_done_callback(lambda t: setattr(self, "cleanup", None) if self.cleanup is t else None)
 
     async def _close_user_turn(self, reason: str):
         ut = self.user_turn
@@ -447,12 +503,25 @@ class Session:
             endpoint_delay_ms=round((t_close - ut.last_voiced_perf) * 1000),
             smart_calls=ut.smart_calls,
         )
-        task = asyncio.create_task(self._finish_user_turn(ut, reason, t_close))
+        prev_finish = self._last_finish
+        task = asyncio.create_task(self._finish_user_turn(ut, reason, t_close, prev_finish))
+        self._last_finish = task
         self.finishing.add(task)
-        task.add_done_callback(self.finishing.discard)
+        self._finishing_turns[ut.n] = task
 
-    async def _finish_user_turn(self, ut: UserTurn, reason: str, t_close: float):
-        await self.set_state("transcribing")
+        def _done(t: asyncio.Task, n: int = ut.n):
+            self.finishing.discard(t)
+            self._finishing_turns.pop(n, None)
+            if self._last_finish is t:
+                self._last_finish = None
+
+        task.add_done_callback(_done)
+
+    async def _finish_user_turn(
+        self, ut: UserTurn, reason: str, t_close: float, prev_finish: asyncio.Task | None = None
+    ):
+        if self.user_turn is None:
+            await self.set_state("transcribing")
         try:
             text = (await ut.stt.finish()).strip()
         except Exception as e:  # noqa: BLE001 - any engine failure costs this turn's words, nothing else
@@ -469,13 +538,17 @@ class Session:
             engine=ut.stt_cfg["id"],
             finalize_ms=round((t_final - t_close) * 1000),
             audio_ms=round(len(audio) / MIC_SR * 1000),
-            first_partial_ms=ut.first_partial_perf and round((ut.first_partial_perf - ut.started_perf) * 1000),
+            first_partial_ms=(
+                round((ut.first_partial_perf - ut.started_perf) * 1000) if ut.first_partial_perf is not None else None
+            ),
             partials=ut.partials,
             wav=wav,
         )
         await self.send(
             {"type": "stt_final", "turn": ut.n, "text": text, "finalize_ms": round((t_final - t_close) * 1000)}
         )
+        if prev_finish is not None and not prev_finish.done():
+            await asyncio.wait({prev_finish})
         if self.cleanup is not None:
             # the interrupted reply's heard text must land in history before this user message;
             # wait() rather than gather(): cancelling this task (Stop) must not cancel the cleanup
@@ -494,15 +567,15 @@ class Session:
             self.messages.append({"role": "user", "content": text})
             merged = False
         self.log.log("user_message", turn=ut.n, merged_into_previous=merged, content=self.messages[-1]["content"])
-        if self.user_turn is not None:
-            # user already speaking again: their next turn will merge and trigger the reply
+        if self.user_turn is not None or any(n > ut.n for n in self._finishing_turns):
+            # user already speaking again (or a newer turn is finalizing): defer the reply
             return
         await self._start_response(ut, t_close, t_final)
 
     async def _reply_if_waiting(self, ut: UserTurn, t_close: float, t_final: float):
         """After a turn that added nothing (noise, STT error): an earlier turn may have deferred its
         reply to this one, so answer the pending user message now if nothing else will."""
-        if self.user_turn is not None or self._assistant_active():
+        if self.user_turn is not None or any(n > ut.n for n in self._finishing_turns) or self._assistant_active():
             return
         if self.messages and self.messages[-1]["role"] == "user":
             await self._start_response(ut, t_close, t_final)
@@ -555,7 +628,8 @@ class Session:
             tts=r.cfg["tts"],
             show_thinking=bool(llm_cfg.get("show_thinking")),
         )
-        await self.set_state("thinking")
+        if self.response is r and not r.stopping and self.user_turn is None:
+            await self.set_state("thinking")
         await self.send(
             {"type": "assistant_start", "turn": r.n, "model": llm_cfg["model"], "reasoning": llm_cfg["reasoning"]}
         )
@@ -618,6 +692,7 @@ class Session:
                 )
                 raise
             except Exception as e:  # noqa: BLE001
+                r.llm_failed = True
                 self.log.error("llm_error", e, turn=r.n, request_id=r.marks.get("request_id"))
                 await self.send({"type": "error", "message": f"Claude error: {e}"})
             finally:
@@ -630,7 +705,8 @@ class Session:
                     r.seg_start[idx] = r.samples_sent
                 if "first_audio" not in r.marks:
                     r.marks["first_audio"] = time.perf_counter()
-                    await self.set_state("speaking")
+                    if self.response is r and not r.stopping and self.user_turn is None:
+                        await self.set_state("speaking")
                 await self.send_audio(r.n, audio)
                 r.audio.append(audio)
                 r.samples_sent += len(audio)
@@ -656,7 +732,8 @@ class Session:
                 segments=len(r.segments),
             )
             if r.samples_sent == 0:
-                await self._finalize_response(r, "", "no_audio")  # nothing was spoken: keep it out of history
+                outcome = "llm_error" if r.llm_failed else ("tts_error" if r.tts_failed else "no_audio")
+                await self._finalize_response(r, "", outcome)  # nothing was spoken: keep it out of history
             elif r.drained_early is not None:
                 await self._finish_played(r, "completed", r.drained_early)
             else:
@@ -716,28 +793,30 @@ class Session:
             tts_wav=wav,
             underrun_events=r.underruns,
         )
-        cfg_label = f"{(cfg.get('llm') or {}).get('model', '').replace('claude-', '')}/{(cfg.get('llm') or {}).get('reasoning')} · {(cfg.get('stt') or {}).get('id')} · {(cfg.get('tts') or {}).get('id')}"
         await self.send(
             {
                 "type": "turn_metrics",
                 "turn": r.n,
                 "outcome": outcome,
                 "metrics": metrics,
-                "config": cfg_label,
+                "config": _config_label(cfg),
                 # whenever history differs from what was generated, so the page can mark the unheard part
                 "heard_text": assistant_text if assistant_text != r.text.strip() else None,
             }
         )
         if self.response is r:
             self.response = None
-            if self.user_turn is None:
+            if self.running and self.user_turn is None and not self.finishing:
                 await self.set_state("listening")
 
-    async def _cancel_response(self, reason: str):
-        r = self.response
+    async def _cancel_response(self, reason: str, target: Response | None = None):
+        r = target if target is not None else self.response
         if r is None:
             return
-        self.response = None
+        if self.response is r:
+            self.response = None
+        if target is not None and r.finalized:
+            return
         if r.task and not r.task.done():
             r.task.cancel()
             await asyncio.gather(r.task, return_exceptions=True)
@@ -774,7 +853,7 @@ class Session:
             "barge_in",
             turn=r.n,
             played_samples=played,
-            played_ms=played and round(played / OUT_SR * 1000),
+            played_ms=round(played / OUT_SR * 1000) if played is not None else None,
             total_samples=r.samples_sent,
             fully_heard=fully_heard,
             heard_text=heard,
@@ -823,50 +902,3 @@ def _heard(r: Response, played: int | None) -> tuple[str, bool]:
         return r.text.strip(), True
     words = heard_text(r.segments, r.seg_start, r.samples_sent, played)
     return (words + "…" if words else ""), False
-
-
-def heard_text(
-    segments: list[tuple[int, str]], seg_start: dict[int, int], samples_sent: int, played: int | None
-) -> str:
-    """The words of a reply the user actually heard before cutting in.
-
-    Segments whose audio finished playing are kept whole; the segment that was playing is cut in
-    proportion to how much of its audio played (at least one word). `played` is None when the
-    browser never acknowledged the stop: assume everything sent was heard.
-    """
-    if played is None:
-        played = samples_sent
-    text_of = dict(segments)
-    starts = sorted(seg_start.items())
-    words: list[str] = []
-    for i, (idx, start) in enumerate(starts):
-        if start >= played:
-            break
-        seg_words = text_of.get(idx, "").split()
-        end = starts[i + 1][1] if i + 1 < len(starts) else samples_sent
-        if played >= end:
-            words += seg_words
-        else:
-            frac = (played - start) / max(1, end - start)
-            words += seg_words[: max(1, round(frac * len(seg_words)))]
-    return " ".join(words)
-
-
-def _norm(word: str) -> str:
-    return "".join(c for c in word.lower() if c.isalnum())
-
-
-def join_transcripts(prev: str, new: str, max_overlap: int = 3) -> str:
-    """Append a resumed turn's transcript to the previous one, dropping the words they share.
-
-    A resumed turn's pre-roll reaches back over the pause into audio the previous turn already
-    transcribed, so its first word or two may repeat the previous turn's last ("tell me what" +
-    "what the weather"). Pre-roll can't simply be cut short: a word split by the pause would then
-    be lost from both turns. Compared ignoring case and punctuation.
-    """
-    a, b = prev.split(), new.split()
-    for k in range(min(max_overlap, len(a), len(b)), 0, -1):
-        if [_norm(w) for w in a[-k:]] == [_norm(w) for w in b[:k]]:
-            b = b[k:]
-            break
-    return " ".join([*a, *b])

@@ -58,7 +58,6 @@ class EventLog:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         self.path = LOG_DIR / f"{self.name}.jsonl"
         self.rec_dir = REC_DIR / self.name
-        self.rec_dir.mkdir(parents=True, exist_ok=True)
         self.mic_samples = 0
         self.turn = 0
         self._q: queue.SimpleQueue = queue.SimpleQueue()
@@ -110,31 +109,51 @@ class EventLog:
         self._writer.join(timeout=30)
 
     def _write_loop(self):
-        mic_path = self.rec_dir / "mic.wav"
-        with (
-            open(self.path, "a") as f,
-            sf.SoundFile(mic_path, "w", samplerate=MIC_SR, channels=1, subtype="PCM_16") as mic,
-        ):
-            while True:
-                kind, item = self._q.get()
-                if kind == "stop":
-                    return
-                t0 = time.perf_counter()
+        mic: sf.SoundFile | None = None
+        rec_dir_ready = False
+        try:
+            with open(self.path, "a") as f:
+                while True:
+                    kind, item = self._q.get()
+                    if kind == "stop":
+                        return
+                    t0 = time.perf_counter()
+                    try:
+                        if kind == "line":
+                            f.write(item)
+                            if self._q.empty():
+                                f.flush()
+                        elif kind in ("mic", "wav"):
+                            if not rec_dir_ready:
+                                self.rec_dir.mkdir(parents=True, exist_ok=True)
+                                rec_dir_ready = True
+                            if kind == "mic":
+                                if mic is None:
+                                    mic = sf.SoundFile(
+                                        self.rec_dir / "mic.wav", "w", samplerate=MIC_SR, channels=1, subtype="PCM_16"
+                                    )
+                                mic.write(item)
+                            else:
+                                p, audio, sr = item
+                                sf.write(p, audio, sr, subtype="PCM_16")
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[eventlog {self.sid}] {kind} write failed: {e!r}", file=sys.stderr)
+                    ms = (time.perf_counter() - t0) * 1000
+                    if ms > STALL_MS:
+                        try:
+                            f.write(
+                                self._record(
+                                    "disk_stall", None, {"op": kind, "ms": round(ms), "queued": self._q.qsize()}
+                                )
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            print(f"[eventlog {self.sid}] disk_stall write failed: {e!r}", file=sys.stderr)
+        finally:
+            if mic is not None:
                 try:
-                    if kind == "line":
-                        f.write(item)
-                        if self._q.empty():
-                            f.flush()
-                    elif kind == "mic":
-                        mic.write(item)
-                    elif kind == "wav":
-                        p, audio, sr = item
-                        sf.write(p, audio, sr, subtype="PCM_16")
+                    mic.close()
                 except Exception as e:  # noqa: BLE001
-                    print(f"[eventlog {self.sid}] {kind} write failed: {e!r}", file=sys.stderr)
-                ms = (time.perf_counter() - t0) * 1000
-                if ms > STALL_MS:
-                    f.write(self._record("disk_stall", None, {"op": kind, "ms": round(ms), "queued": self._q.qsize()}))
+                    print(f"[eventlog {self.sid}] mic.wav close failed: {e!r}", file=sys.stderr)
 
 
 def environment_info() -> dict:

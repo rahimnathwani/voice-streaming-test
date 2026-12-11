@@ -38,6 +38,12 @@ def test_abbreviations_and_initials_do_not_end_sentences():
     assert not any(s.endswith("Dr.") or s.endswith("e.g.") for s in segs)
 
 
+def test_parenthesized_abbreviations_and_dotted_acronyms_do_not_end_sentences():
+    segs = feed("Sure thing. Visit the U.S. (e.g. Boston) today. Bye. ")
+    assert "Visit the U.S. (e.g. Boston) today." in " ".join(segs)
+    assert not any(s.endswith("U.S.") or s.endswith("e.g.") for s in segs)
+
+
 def test_paragraph_break_ends_segment():
     assert feed("First line here\nSecond line") == ["First line here", "Second line"]
 
@@ -46,13 +52,20 @@ def test_long_run_without_sentence_end_is_split():
     seg = Segmenter(max_chars=40)
     seg.push("Done. ")
     out = seg.push("one, two, three, four, five, six, seven, eight, nine, ten ")
-    assert out and all(len(s) <= 60 for s in out)
+    assert out and all(len(s) <= 40 for s in out)
+
+
+def test_long_first_segment_without_punctuation_is_split():
+    seg = Segmenter(first_min_chars=24, max_chars=40)
+    out = seg.push("one two three four five six seven eight nine ten eleven")
+    assert out and len(out[0]) <= 40
 
 
 def test_markdown_is_not_read_aloud():
     assert clean_for_speech("## Steps\n- **Bold** and `code` [link](http://x.y)") == "Steps Bold and code link"
     assert clean_for_speech("1. first\n2. second") == "first second"
     assert clean_for_speech("```py\nprint(1)\n```after") == "after"
+    assert feed("```python\nx = 1\n```") == ["x = 1"]
 
 
 def test_flush_empty():

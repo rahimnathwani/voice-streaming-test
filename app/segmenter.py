@@ -12,10 +12,25 @@ _CLAUSE = re.compile(r"[,;:—–]\s")
 _ABBREV = {"e.g", "i.e", "etc", "vs", "mr", "mrs", "ms", "dr", "st", "jr", "sr", "approx", "no", "fig"}
 
 
+def _is_non_terminal_abbrev(word: str, punct: str) -> bool:
+    if punct != ".":
+        return False
+    if word in _ABBREV:
+        return True
+    if len(word) == 1 and word.isalpha():
+        return True
+    if "." in word:
+        parts = [p for p in word.split(".") if p]
+        if parts and all(p.isalpha() and 1 <= len(p) <= 2 for p in parts):
+            return True
+    return False
+
+
 def _sentence_ends(b: str):
     for m in _SENT_END.finditer(b):
-        word = re.split(r"\s", b[: m.start()])[-1].lower().rstrip(".")
-        if word in _ABBREV or (len(word) == 1 and word.isalpha() and b[m.start()] == "."):
+        raw = re.split(r"\s", b[: m.start()])[-1]
+        word = raw.lstrip("([\"'").lower().rstrip(".")
+        if _is_non_terminal_abbrev(word, b[m.start()]):
             continue
         yield m
 
@@ -29,6 +44,7 @@ def _last(it):
 
 _MD = [
     (re.compile(r"```.*?```", re.S), " "),
+    (re.compile(r"```[^\n]*"), ""),
     (re.compile(r"`([^`]*)`"), r"\1"),
     (re.compile(r"\*\*([^*]+)\*\*"), r"\1"),
     (re.compile(r"\*([^*]+)\*"), r"\1"),
@@ -42,7 +58,7 @@ _MD = [
 def clean_for_speech(text: str) -> str:
     for pat, rep in _MD:
         text = pat.sub(rep, text)
-    text = text.replace("*", "").replace("#", "")
+    text = text.replace("`", "").replace("*", "").replace("#", "")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -67,6 +83,13 @@ class Segmenter:
                 self.count += 1
         return out
 
+    def _split_long(self, b: str) -> int | None:
+        end = _last(m.end() for m in _CLAUSE.finditer(b, 0, self.max_chars))
+        if end is None:
+            sp = b.rfind(" ", 0, self.max_chars)
+            end = sp + 1 if sp > 0 else None
+        return end
+
     def _cut(self) -> str | None:
         """Remove and return the next segment from the buffer, or None if it isn't complete yet."""
         b = self.buf.lstrip("\n")
@@ -78,12 +101,13 @@ class Segmenter:
             clause = next((m.end() for m in _CLAUSE.finditer(b) if m.end() >= self.first_min_chars), None)
             sentence = next((m.end() for m in _sentence_ends(b)), None)
             end = min((e for e in (clause, sentence) if e is not None), default=None)
+            if end is None and len(b) > self.max_chars:
+                end = self._split_long(b)
         else:
             # later segments queue behind audio already playing: take every complete sentence
             end = _last(m.end() for m in _sentence_ends(b))
             if end is None and len(b) > self.max_chars:
-                end = _last(m.end() for m in _CLAUSE.finditer(b)) or b.rfind(" ")
-                end = end if end > 0 else None
+                end = self._split_long(b)
         if end is None:
             return None
         self.buf = b[end:]

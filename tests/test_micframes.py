@@ -51,6 +51,22 @@ def test_recent_returns_preroll_after_a_sample():
     assert len(mic.recent(0)) == 3  # history is bounded
 
 
+def test_recent_until_sample_excludes_later_batched_frames():
+    mic = MicFrames(history=10)
+    mic.push(0, np.concatenate([packet(FRAME, float(i)) for i in range(4)]))
+    assert [f[0] for f in mic.recent(FRAME, until_sample=2 * FRAME)] == [1.0]
+
+
+def test_reset_clears_buffer_and_history():
+    mic = MicFrames()
+    mic.arrived(FRAME, perf=1.0)
+    mic.push(0, packet(FRAME + 100, 1.0))
+    mic.reset()
+    assert mic.recent(0) == []
+    frames = mic.push(0, packet(FRAME, 2.0))
+    assert len(frames) == 1 and frames[0].end_sample == FRAME
+
+
 def test_metrics_skip_missing_marks():
     marks = {"last_voiced": 1.0, "turn_close": 1.3, "playback_started": 2.5}
     m = turn_metrics(marks, samples_sent=24_000, underruns=[{"gap_ms": 40}, {"gap_ms": None}])

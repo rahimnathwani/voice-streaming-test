@@ -16,6 +16,8 @@ import anthropic
 
 from .catalog import LLM_BY_ID
 
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
 DEFAULT_SYSTEM = (
     "You are a friendly, helpful voice assistant in a live spoken conversation. "
     "Everything you write is converted to speech, so: talk naturally in plain sentences; "
@@ -31,7 +33,7 @@ DEFAULT_SYSTEM = (
 
 def build_params(model_id: str, reasoning: str, show_thinking: bool, system: str, messages: list[dict]) -> dict:
     spec = LLM_BY_ID[model_id]
-    if reasoning not in spec["reasoning"]:
+    if reasoning not in spec.reasoning:
         raise ValueError(f"{reasoning!r} is not a valid reasoning option for {model_id}")
     p: dict = {
         "model": model_id,
@@ -41,7 +43,7 @@ def build_params(model_id: str, reasoning: str, show_thinking: bool, system: str
         "cache_control": {"type": "ephemeral"},
     }
     if reasoning == "off":
-        p["thinking"] = spec["off_thinking"]
+        p["thinking"] = spec.off_thinking
     else:
         p["thinking"] = {"type": "adaptive", "display": "summarized" if show_thinking else "omitted"}
         p["output_config"] = {"effort": reasoning}
@@ -64,12 +66,10 @@ class Claude:
     ) -> dict:
         """Stream one reply. Fills `marks` with perf_counter timestamps as events happen
         (so a cancelled stream still leaves partial timings). Returns a result dict."""
-        use_fb = LLM_BY_ID[params["model"]]["fallbacks"]
+        use_fb = LLM_BY_ID[params["model"]].fallbacks
         marks["request"] = time.perf_counter()
         if use_fb:
-            cm = self.client.beta.messages.stream(
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **params
-            )
+            cm = self.client.beta.messages.stream(betas=[FALLBACK_BETA], fallbacks="default", **params)
         else:
             cm = self.client.messages.stream(**params)
         block_types = []
@@ -89,7 +89,7 @@ class Claude:
                         if ev.delta.thinking:
                             marks.setdefault("first_thinking", time.perf_counter())
                             await on_thinking(ev.delta.thinking)
-                    elif ev.delta.type == "text_delta":
+                    elif ev.delta.type == "text_delta" and ev.delta.text:
                         marks.setdefault("first_text", time.perf_counter())
                         await on_text(ev.delta.text)
             final = await s.get_final_message()

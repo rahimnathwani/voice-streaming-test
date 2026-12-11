@@ -27,6 +27,12 @@ class MicFrames:
         self.arrivals: deque[tuple[int, float]] = deque(maxlen=400)  # (end_sample, perf) per packet
         self.history: deque[Frame] = deque(maxlen=history)
 
+    def reset(self) -> None:
+        self.buf = np.zeros(0, np.float32)
+        self.buf_start = 0
+        self.arrivals.clear()
+        self.history.clear()
+
     def arrived(self, end_sample: int, perf: float | None = None) -> None:
         """Record that mic.wav samples up to end_sample had arrived at `perf`."""
         self.arrivals.append((end_sample, time.perf_counter() if perf is None else perf))
@@ -53,6 +59,10 @@ class MicFrames:
                 return perf
         return self.arrivals[-1][1] if self.arrivals else time.perf_counter()
 
-    def recent(self, since_sample: int) -> list[np.ndarray]:
-        """Remembered frames that end after `since_sample`, oldest first (pre-roll for STT)."""
-        return [f.samples for f in self.history if f.end_sample > since_sample]
+    def recent(self, since_sample: int, until_sample: int | None = None) -> list[np.ndarray]:
+        """Remembered frames ending in (since_sample, until_sample], oldest first (pre-roll for STT)."""
+        return [
+            f.samples
+            for f in self.history
+            if f.end_sample > since_sample and (until_sample is None or f.end_sample <= until_sample)
+        ]

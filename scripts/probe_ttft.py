@@ -31,12 +31,12 @@ load_dotenv(ROOT / ".env")
 import anthropic  # noqa: E402
 
 from app.catalog import LLM_BY_ID  # noqa: E402
-
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
+from app.eventlog import LOG_DIR  # noqa: E402
+from app.llm import FALLBACK_BETA  # noqa: E402
 
 
 def find_request(session: str | None, turn: int | None) -> dict:
-    files = sorted((ROOT / "logs" / "sessions").glob("*.jsonl"), reverse=True)
+    files = sorted(LOG_DIR.glob("*.jsonl"), reverse=True)
     if session:
         files = [f for f in files if session in f.name]
     for f in files:
@@ -55,7 +55,7 @@ def arm_params(base: dict, model: str, cache: bool) -> dict:
     p = {k: v for k, v in base.items() if k != "cache_control"}
     p["model"] = model
     if base.get("thinking", {}).get("type") != "adaptive":
-        p["thinking"] = LLM_BY_ID[model]["off_thinking"]
+        p["thinking"] = LLM_BY_ID[model].off_thinking
     if cache:
         p["cache_control"] = {"type": "ephemeral"}
     return p
@@ -109,48 +109,54 @@ async def main():
     if a.haiku:
         h = [("haiku cache", "claude-haiku-5-5", True, False), ("haiku nocache", "claude-haiku-5-5", False, False)]
         for i in range(a.haiku):
-            (rounds[i] if i < len(rounds) else rounds.append([]) or rounds[-1]).extend(h)
+            if i >= len(rounds):
+                rounds.append([])
+            rounds[i].extend(h)
     client = anthropic.AsyncAnthropic(max_retries=0)
     out_dir = Path(os.environ.get("VST_PROBE_DIR", ROOT / "logs" / "probe"))
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"ttft_{datetime.now():%Y%m%d-%H%M%S}.jsonl"
 
-    # warm the connection and the cache (not measured)
-    for _, model, _, fb in arms[:1] + ([("haiku cache", "claude-haiku-5-5", True, False)] if a.haiku else []):
-        await one(client, arm_params(base, model, True), fb)
+    try:
+        # warm the connection and the cache (not measured)
+        for _, model, _, fb in arms[:1] + ([("haiku cache", "claude-haiku-5-5", True, False)] if a.haiku else []):
+            await one(client, arm_params(base, model, True), fb)
 
-    res: dict[str, list[dict]] = {}
-    with open(out, "w") as f:
-        for i, rnd in enumerate(rounds):
-            random.shuffle(rnd)
-            for name, model, cache, fb in rnd:
-                try:
-                    r = await one(client, arm_params(base, model, cache), fb)
-                except Exception as e:  # noqa: BLE001
-                    r = {"error": repr(e)}
-                r.update(arm=name, round=i, ts=datetime.now().isoformat(timespec="milliseconds"))
-                f.write(json.dumps(r) + "\n")
-                f.flush()
-                res.setdefault(name, []).append(r)
-                print(
-                    f"  r{i} {name:26} "
-                    + (
-                        f"ttft={r['ttft_ms']:5} hdr={r['headers_ms']:5} cache_read={r['cache_read']}"
-                        if "error" not in r
-                        else r["error"][:120]
+        res: dict[str, list[dict]] = {}
+        with open(out, "w") as f:
+            for i, rnd in enumerate(rounds):
+                random.shuffle(rnd)
+                for name, model, cache, fb in rnd:
+                    try:
+                        r = await one(client, arm_params(base, model, cache), fb)
+                    except Exception as e:  # noqa: BLE001
+                        r = {"error": repr(e)}
+                    r.update(arm=name, round=i, ts=datetime.now().isoformat(timespec="milliseconds"))
+                    f.write(json.dumps(r) + "\n")
+                    f.flush()
+                    res.setdefault(name, []).append(r)
+                    print(
+                        f"  r{i} {name:26} "
+                        + (
+                            f"ttft={r['ttft_ms']:5} hdr={r['headers_ms']:5} cache_read={r['cache_read']}"
+                            if "error" not in r
+                            else r["error"][:120]
+                        )
                     )
-                )
-                await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.5)
 
-    print(f"\n{'arm':26} {'n':>3} {'median':>7} {'p90':>6} {'min':>6} {'max':>6}  cache_read")
-    for name, rs in res.items():
-        t = sorted(r["ttft_ms"] for r in rs if "error" not in r)
-        if not t:
-            continue
-        p90 = t[min(len(t) - 1, round(0.9 * (len(t) - 1)))]
-        cr = sorted({r["cache_read"] for r in rs if "error" not in r})
-        print(f"{name:26} {len(t):3} {statistics.median(t):7.0f} {p90:6} {t[0]:6} {t[-1]:6}  {cr}")
-    print(f"\nraw: {out}")
+        print(f"\n{'arm':26} {'n':>3} {'median':>7} {'p90':>6} {'min':>6} {'max':>6}  cache_read")
+        for name, rs in res.items():
+            t = sorted(r["ttft_ms"] for r in rs if "error" not in r)
+            if not t:
+                continue
+            p90 = t[min(len(t) - 1, round(0.9 * (len(t) - 1)))]
+            cr = sorted({r["cache_read"] for r in rs if "error" not in r})
+            print(f"{name:26} {len(t):3} {statistics.median(t):7.0f} {p90:6} {t[0]:6} {t[-1]:6}  {cr}")
+        print(f"\nraw: {out}")
+    finally:
+        await client.close()
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

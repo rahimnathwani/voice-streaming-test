@@ -16,15 +16,19 @@ from fastapi.staticfiles import StaticFiles
 
 from . import catalog
 from .llm import DEFAULT_SYSTEM
-from .session import Session, load_shared_models
+from .session import Session
+from .turn import load_shared_models
 
 ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT / ".env")
-KEYS = {"DEEPGRAM_API_KEY": os.environ.get("DEEPGRAM_API_KEY", "")}  # the Anthropic SDK reads its own key
+
+
+def _keys() -> dict[str, str]:
+    return {"DEEPGRAM_API_KEY": os.environ.get("DEEPGRAM_API_KEY", "")}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    load_dotenv(ROOT / ".env")
     await load_shared_models()  # Silero VAD + Smart Turn, so the first turn isn't slow
     yield
 
@@ -46,12 +50,21 @@ async def get_catalog():
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
-    s = Session(ws, KEYS)
+    s = Session(ws, _keys())
     await s.send({"type": "hello", "sid": s.sid, "log": str(s.log.path), "recordings": str(s.log.rec_dir)})
     pending: set[asyncio.Task] = set()
 
     def spawn(coro):
-        t = asyncio.create_task(coro)
+        async def guarded():
+            try:
+                await coro
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                s.log.error("ws_task_error", e)
+                await s.send({"type": "error", "message": f"Server error: {e!r}"})
+
+        t = asyncio.create_task(guarded())
         pending.add(t)
         t.add_done_callback(pending.discard)
 
@@ -63,10 +76,24 @@ async def ws_endpoint(ws: WebSocket):
             if msg.get("bytes") is not None:
                 s.on_mic(msg["bytes"])
                 continue
-            data = json.loads(msg["text"])
+            text = msg.get("text")
+            if text is None:
+                continue
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                await s.send({"type": "error", "message": "Invalid JSON message."})
+                continue
+            if not isinstance(data, dict):
+                await s.send({"type": "error", "message": "Message must be a JSON object."})
+                continue
             typ = data.get("type")
             if typ == "config":
-                spawn(s.apply_config(data["config"]))  # model loads can take seconds
+                cfg = data.get("config")
+                if not isinstance(cfg, dict):
+                    await s.send({"type": "error", "message": "Invalid config payload."})
+                    continue
+                spawn(s.apply_config(cfg))  # model loads can take seconds
             elif typ == "start":
                 spawn(s.start())
             elif typ == "stop":
@@ -91,6 +118,7 @@ async def ws_endpoint(ws: WebSocket):
 def main():
     import uvicorn
 
+    load_dotenv(ROOT / ".env")
     port = int(os.environ.get("PORT", "8770"))
     uvicorn.run("app.server:app", host="127.0.0.1", port=port, log_level="info", ws_max_size=16 * 1024 * 1024)
 

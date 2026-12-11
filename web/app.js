@@ -7,6 +7,7 @@ let CAT = null;
 let ws = null;
 let micCtx = null, playCtx = null, micNode = null, playNode = null, micStream = null;
 let running = false;
+let starting = false;
 let configTimer = null;
 const turns = new Map(); // turn -> {userEl, asstEl, textEl, thinkEl, thinkPre, text, model, reasoning}
 
@@ -85,8 +86,23 @@ function fillTts(savedTts) {
   renderOptions($("tts-options"), e.options, "tts", savedTts?.id === e.id ? savedTts.options : null);
 }
 
+const TURN_INPUT_BOUNDS = {
+  min_speech_ms: [16, 10000],
+  pause_ms: [0, 10000],
+  max_silence_ms: [16, 60000],
+  barge_in_ms: [16, 10000],
+  preroll_ms: [0, 10000],
+};
+
 async function init() {
-  CAT = await (await fetch("/api/catalog")).json();
+  try {
+    const res = await fetch("/api/catalog");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    CAT = await res.json();
+  } catch (err) {
+    toast(`Could not load catalog: ${err}`);
+    return;
+  }
   const s = saved();
 
   for (const m of CAT.llm_models) opt($("llm-model"), m.id, m.label);
@@ -115,7 +131,16 @@ async function init() {
     lab.textContent = k.replaceAll("_", " ");
     const inp = document.createElement("input");
     inp.type = "number";
-    inp.step = k.includes("threshold") ? "0.05" : "16";
+    if (k.includes("threshold")) {
+      inp.step = "0.05";
+      inp.min = "0";
+      inp.max = "1";
+    } else {
+      const [lo, hi] = TURN_INPUT_BOUNDS[k] || [0, 10000];
+      inp.step = "16";
+      inp.min = String(lo);
+      inp.max = String(hi);
+    }
     inp.dataset.key = k;
     inp.value = s.turn?.[k] ?? v;
     inp.addEventListener("change", onSettingsChange);
@@ -151,7 +176,12 @@ async function init() {
 
 function currentConfig(forStorage = false) {
   const turn = {};
-  $("turn-params").querySelectorAll("input").forEach((i) => (turn[i.dataset.key] = Number(i.value)));
+  $("turn-params").querySelectorAll("input").forEach((i) => {
+    const key = i.dataset.key;
+    const raw = i.value.trim();
+    const num = raw === "" ? NaN : Number(raw);
+    turn[key] = Number.isFinite(num) ? num : CAT.turn_defaults[key];
+  });
   const cfg = {
     llm: { model: $("llm-model").value, reasoning: $("llm-reasoning").value, show_thinking: $("llm-thinking").checked && !$("llm-thinking").disabled },
     stt: { id: $("stt-engine").value, options: readOptions($("stt-options")) },
@@ -176,14 +206,12 @@ function onSettingsChange() {
 
 function pushConfig() {
   if (!configValid()) return;
-  const c = currentConfig();
-  delete c.mic;
-  send({ type: "config", config: c });
+  send({ type: "config", config: currentConfig() });
 }
 
 function updateButtons() {
   const ok = configValid() && ws && ws.readyState === 1;
-  $("btn-start").disabled = !ok || running;
+  $("btn-start").disabled = !ok || running || starting;
   $("btn-stop").disabled = !running;
   $("btn-start").title = configValid() ? "" : "Choose a Claude model and a reasoning level first";
 }
@@ -196,6 +224,14 @@ function clientEvent(event, extra = {}) {
   send({ type: "client_event", event, client_ms: Math.round(performance.now()), ...extra });
 }
 
+function clearModelStatuses() {
+  for (const kind of ["stt", "tts"]) {
+    const el = $(`${kind}-status`);
+    el.className = "model-status";
+    el.textContent = "";
+  }
+}
+
 function connect() {
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
@@ -203,6 +239,7 @@ function connect() {
   ws.onclose = () => {
     // the server-side session is gone: release the mic so a later Start builds a fresh pipeline
     setState("disconnected");
+    clearModelStatuses();
     teardownAudio();
     turns.clear(); // the next session numbers its turns from 1 again; old bubbles stay visible
     setTimeout(connect, 1500);
@@ -211,6 +248,7 @@ function connect() {
 }
 
 function onBinary(buf) {
+  if (buf.byteLength < 5) return;
   const dv = new DataView(buf);
   const kind = dv.getUint8(0);
   const turn = dv.getUint32(1, true);
@@ -226,7 +264,10 @@ function onJson(m) {
     case "hello":
       $("log-path").textContent = `Session ${m.sid} · log: ${m.log} · audio: ${m.recordings}`;
       break;
-    case "state": setState(m.state); break;
+    case "state":
+      setState(m.state);
+      if (m.state === "idle" && running) teardownAudio();
+      break;
     case "vad": $("vad").classList.toggle("on", m.speech); break;
     case "config_ok": break;
     case "model_status": {
@@ -315,7 +356,7 @@ function onMetrics(m) {
   if (t?.asstEl) {
     if (m.heard_text != null) {
       const heard = m.heard_text.replace(/…$/, "");
-      const full = t.text;
+      const full = t.text.trim().replace(/\s+/g, " ");
       t.textEl.innerHTML = "";
       const a = document.createElement("span");
       a.textContent = heard + " ";
@@ -361,11 +402,17 @@ function toast(msg) {
 
 // ------------------------------------------------------------------ audio
 async function start() {
-  if (!configValid() || micCtx) return;
+  if (!configValid() || micCtx || starting) return;
+  starting = true;
+  updateButtons();
   try {
     pushConfig();
     micCtx = new AudioContext();
     playCtx = new AudioContext({ sampleRate: 24000 });
+    await Promise.all([micCtx.resume(), playCtx.resume()]);
+    if (playCtx.sampleRate !== 24000) {
+      toast(`Playback AudioContext rate is ${playCtx.sampleRate} Hz instead of 24000 Hz; audio pitch/speed may be off.`);
+    }
     await micCtx.audioWorklet.addModule("/static/worklets.js");
     await playCtx.audioWorklet.addModule("/static/worklets.js");
     micStream = await navigator.mediaDevices.getUserMedia({
@@ -406,10 +453,12 @@ async function start() {
     };
     running = true;
     send({ type: "start" });
-    updateButtons();
   } catch (err) {
     toast(`Could not start audio: ${err}`);
     await stop();
+  } finally {
+    starting = false;
+    updateButtons();
   }
 }
 
@@ -420,6 +469,7 @@ async function stop() {
 
 async function teardownAudio() {
   running = false;
+  $("vad").classList.remove("on");
   micStream?.getTracks().forEach((t) => t.stop());
   const ctxs = [micCtx, playCtx];
   micCtx = playCtx = micNode = playNode = micStream = null;

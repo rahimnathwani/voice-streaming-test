@@ -41,6 +41,10 @@ def watch(log):
     _logs.add(log)
 
 
+def unwatch(log):
+    _logs.discard(log)
+
+
 def freeze(log=None, why: str = ""):
     if not FREEZE:
         return

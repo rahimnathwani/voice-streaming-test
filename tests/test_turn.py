@@ -1,3 +1,5 @@
+import pytest
+
 from app.catalog import TURN_DEFAULTS, public_catalog
 from app.turn import FRAME_MS, TurnParams, VadTracker
 
@@ -11,6 +13,25 @@ def test_from_dict_coerces_types_and_ignores_unknown_keys():
 
 def test_from_dict_none_gives_defaults():
     assert TurnParams.from_dict(None) == TurnParams()
+
+
+def test_from_dict_rejects_methods_booleans_nan_and_out_of_range():
+    # methods/dunders are ignored, never overwritten
+    p = TurnParams.from_dict({"from_dict": "evil", "__class__": "evil"})
+    assert callable(p.from_dict)
+
+    for bad in (
+        {"vad_threshold": True},
+        {"vad_threshold": "nan"},
+        {"vad_threshold": float("inf")},
+        {"vad_threshold": 1.5},
+        {"vad_threshold": -0.1},
+        {"min_speech_ms": 0},
+        {"max_silence_ms": "not_an_int"},
+        {"barge_in_ms": -10},
+    ):
+        with pytest.raises(ValueError):
+            TurnParams.from_dict(bad)
 
 
 def test_ui_defaults_come_from_turn_params():

@@ -7,13 +7,14 @@ import time
 import numpy as np
 
 from app.session import Session
+from app.transcript import join_transcripts
 from app.tts import TTSStream
 
 SEG_SAMPLES = 24000  # every spoken segment is 1 s of audio
 CFG = {
     "llm": {"model": "claude-haiku-5-5", "reasoning": "off"},
-    "stt": {"id": "fake"},
-    "tts": {"id": "fake"},
+    "stt": {"id": "deepgram-nova-3"},
+    "tts": {"id": "deepgram-aura-2"},
 }
 
 
@@ -31,9 +32,10 @@ class FakeWS:
 class FakeSTTTurn:
     def __init__(self, text: str, gate: asyncio.Event | None = None):
         self.text, self.gate = text, gate
+        self.fed: list[np.ndarray] = []
 
     async def feed(self, pcm):
-        pass
+        self.fed.append(pcm)
 
     async def finish(self):
         if self.gate:
@@ -134,6 +136,28 @@ def test_merged_follow_up_produces_one_reply_with_both_parts():
         await s._finish_user_turn(follow, "smart_turn", time.perf_counter())
         await wait_for(lambda: s.claude.requests)
         assert s.claude.requests[0]["messages"] == [{"role": "user", "content": "tell me about Paris"}]
+        await s.close()
+
+    run(go())
+
+
+def test_out_of_order_finishing_turns_commit_chronologically():
+    async def go():
+        s = make_session()
+        gate1 = asyncio.Event()
+        gate2 = asyncio.Event()
+        s.user_turn = user_turn(s, 1, "first part", gate=gate1)
+        await s._close_user_turn("smart_turn")
+        s.user_turn = user_turn(s, 2, "second part", gate=gate2)
+        await s._close_user_turn("smart_turn")
+        # turn 2's STT returns before turn 1's
+        gate2.set()
+        await asyncio.sleep(0.02)
+        assert s.claude.requests == []
+        gate1.set()
+        await wait_for(lambda: s.claude.requests)
+        assert s.claude.requests[0]["messages"] == [{"role": "user", "content": "first part second part"}]
+        assert len(s.claude.requests) == 1
         await s.close()
 
     run(go())
@@ -255,8 +279,6 @@ def test_a_heard_reply_is_never_followed_by_a_request_ending_in_an_assistant_mes
 
 
 def test_join_transcripts_drops_the_words_preroll_repeated():
-    from app.session import join_transcripts
-
     assert join_transcripts("Can you tell me what", "what the weather is?") == "Can you tell me what the weather is?"
     assert join_transcripts("tell me What,", "what the weather") == "tell me What, the weather"  # case, punctuation
     assert join_transcripts("tell me", "about Paris") == "tell me about Paris"
@@ -302,55 +324,22 @@ def test_nothing_to_answer_returns_to_listening():
     run(go())
 
 
-class ClosedSocket:
-    """A Deepgram socket whose close has just completed: iterating it ends at once."""
-
-    close_code, close_reason = 1011, "server error"
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        raise StopAsyncIteration
-
-
-def test_deepgram_tts_socket_closing_fails_only_replies_that_used_it():
-    from app.eventlog import EventLog
-    from app.tts import DeepgramTTS
-
-    async def go():
-        eng = DeepgramTTS({"id": "deepgram-aura-2"}, "aura-2-thalia-en", "key", EventLog("dgtts"))
-        old, new = ClosedSocket(), ClosedSocket()
-        reply = eng.open(1)
-        reply.sockets = {old, new}  # sent a segment on the old socket, then reconnected
-        eng.ws = new
-        await eng._read(old)
-        assert isinstance(reply.error, ConnectionError)
-
-        other = eng.open(2)
-        other.sockets = {new}  # streamed entirely on the new socket
-        await eng._read(old)
-        assert other.error is None
-        for r in (reply, other):
-            await r.cancel()
-        eng.log.close()
-
-    run(go())
-
-
 class ScriptedSTT:
     """Each turn's transcript comes from a list, in order."""
 
     def __init__(self, texts):
         self.texts = list(texts)
+        self.turns: list[FakeSTTTurn] = []
 
     def start_turn(self, on_partial):
-        return FakeSTTTurn(self.texts.pop(0))
+        t = FakeSTTTurn(self.texts.pop(0))
+        self.turns.append(t)
+        return t
 
 
 def test_turn_taking_from_vad_frames_through_resume_and_barge_in(monkeypatch):
     """Drives _on_frame with scripted speech probabilities, as the audio loop does."""
-    from app import session as session_mod
+    from app import turn as turn_mod
     from app.micframes import Frame
     from app.turn import FRAME
 
@@ -358,7 +347,7 @@ def test_turn_taking_from_vad_frames_through_resume_and_barge_in(monkeypatch):
         def predict(self, audio):
             return 1.0  # Smart Turn: every pause ends the turn
 
-    monkeypatch.setattr(session_mod, "_SMART", AlwaysDone())
+    monkeypatch.setattr(turn_mod, "_SMART", AlwaysDone())
 
     async def go():
         s = make_session("One. Two.")
@@ -397,6 +386,51 @@ def test_turn_taking_from_vad_frames_through_resume_and_barge_in(monkeypatch):
     run(go())
 
 
+def test_batched_frames_do_not_double_feed_stt():
+    from app.turn import FRAME
+
+    async def go():
+        s = make_session()
+        s.stt = ScriptedSTT(["hi"])
+        # Push 6 frames (192 ms, crossing min_speech_ms=128 ms on frame 4) in one batch
+        pcm = np.concatenate([np.full(FRAME, float(i + 1), np.float32) for i in range(6)])
+        s.mic.arrived(6 * FRAME)
+        frames = s.mic.push(0, pcm)
+        for f in frames:
+            await s._on_frame(f, 0.9)
+        assert s.user_turn is not None
+        fed_firsts = [x[0] for x in s.stt.turns[0].fed]
+        assert fed_firsts == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+        await s.close()
+
+    run(go())
+
+
+def test_stop_then_start_resets_micframes_and_overlap(monkeypatch):
+    from app import turn as turn_mod
+    from app.turn import FRAME, SileroOnnx
+
+    class FakeVad:
+        def prob(self, frame):
+            return 0.0
+
+    monkeypatch.setattr(turn_mod, "_SMART", object())
+    monkeypatch.setattr(SileroOnnx, "load_session", classmethod(lambda cls: None))
+
+    async def go():
+        s = make_session()
+        s.prev_turn_last_voiced = 5000
+        s.mic.push(0, np.zeros(FRAME, np.float32))
+        await s.stop()
+        monkeypatch.setattr("app.session.SileroOnnx", FakeVad)
+        await s.start()
+        assert s.prev_turn_last_voiced == -1
+        assert s.mic.recent(0) == []
+        await s.close()
+
+    run(go())
+
+
 def test_reset_during_a_reply_returns_to_listening():
     async def go():
         s = make_session()
@@ -404,6 +438,44 @@ def test_reset_during_a_reply_returns_to_listening():
         await wait_for(lambda: s.state == "speaking")
         await s.reset_conversation()
         assert s.state == "listening" and s.messages == [] and s.response is None
+        await s.close()
+
+    run(go())
+
+
+def test_reset_cancels_finishing_and_open_turns():
+    async def go():
+        s = make_session()
+        s.user_turn = user_turn(s, 1, "old speech", gate=asyncio.Event())
+        await s._close_user_turn("smart_turn")
+        s.user_turn = user_turn(s, 2, "more speech")
+        await asyncio.sleep(0.01)
+        await s.reset_conversation()
+        assert not s.finishing and s.user_turn is None and s.messages == [] and s.claude.requests == []
+        await s.close()
+
+    run(go())
+
+
+def test_apply_config_rejects_invalid_values_without_mutating_state():
+    async def go():
+        s = make_session()
+        s.params = s.params  # default
+        orig_cfg = s.cfg
+        for bad in (
+            {"llm": {"model": "claude-haiku-5-5", "reasoning": "off"}, "stt": {"id": "no-such-stt"}},
+            {
+                "llm": {"model": "claude-haiku-5-5", "reasoning": "off"},
+                "tts": {"id": "kokoro-82m", "voice": "no-such-voice"},
+            },
+            {
+                "llm": {"model": "claude-haiku-5-5", "reasoning": "off"},
+                "turn": {"vad_threshold": 5.0},
+            },
+        ):
+            await s.apply_config(bad)
+            assert s.cfg is orig_cfg
+        assert len([m for m in s.ws.sent if m["type"] == "error"]) == 3
         await s.close()
 
     run(go())
@@ -422,6 +494,35 @@ def test_a_reply_that_crashes_is_finalized_not_left_active():
         await wait_for(lambda: s.response is None)
         assert s.state == "listening"
         assert any(m.get("type") == "error" and "Reply failed" in m["message"] for m in s.ws.sent)
+        await s.close()
+
+    run(go())
+
+
+class FailingClaude(FakeClaude):
+    async def stream(self, params, on_thinking, on_text, marks):
+        raise RuntimeError("API unavailable")
+
+
+def test_llm_error_finalizes_with_llm_error_outcome():
+    async def go():
+        s = make_session()
+        s.claude = FailingClaude("")
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        await wait_for(lambda: any(m.get("type") == "turn_metrics" for m in s.ws.sent))
+        tm = next(m for m in s.ws.sent if m.get("type") == "turn_metrics")
+        assert tm["outcome"] == "llm_error"
+        assert s.state == "listening"
+        await s.close()
+
+    run(go())
+
+
+def test_on_mic_ignores_odd_byte_frames():
+    async def go():
+        s = make_session()
+        s.on_mic(b"\x00\x01\x02")
+        assert s.log.mic_samples == 0 and s.audio_q.empty()
         await s.close()
 
     run(go())

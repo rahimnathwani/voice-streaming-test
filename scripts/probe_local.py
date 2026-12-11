@@ -15,7 +15,13 @@ import mlx.core as mx
 import numpy as np
 import soundfile as sf
 
-OUT = Path(os.environ.get("VST_PROBE_DIR", Path(__file__).resolve().parent.parent / "logs" / "probe"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app.catalog import STT_ENGINES, TTS_BY_ID  # noqa: E402
+from app.turn import FRAME, SileroOnnx, SmartTurnOnnx  # noqa: E402
+
+OUT = Path(os.environ.get("VST_PROBE_DIR", ROOT / "logs" / "probe"))
 OUT.mkdir(parents=True, exist_ok=True)
 TEXT = "Hello there. Can you tell me what the weather will be like in Paris tomorrow afternoon?"
 WAV16 = OUT / "utterance_16k.wav"
@@ -35,14 +41,16 @@ def probe_tts():
     from mlx_audio.tts import load
 
     # Kokoro
+    kokoro_spec = TTS_BY_ID["kokoro-82m"]
+    assert kokoro_spec.repo is not None
     t0 = t()
-    k = load("mlx-community/Kokoro-82M-bf16")
+    k = load(kokoro_spec.repo)
     print(f"kokoro load {t() - t0:.2f}s")
     for run in range(2):
         t0 = t()
         first = None
         chunks = []
-        for r in k.generate(TEXT, voice="af_heart", split_pattern=r"[.?!]\s+"):
+        for r in k.generate(TEXT, voice=kokoro_spec.default_voice, split_pattern=r"[.?!]\s+"):
             first = first or t() - t0
             chunks.append(np.array(r.audio))
             sr = r.sample_rate
@@ -54,8 +62,10 @@ def probe_tts():
     sf.write(WAV16, resample(audio, sr, 16000), 16000)
 
     # Qwen3-TTS CustomVoice
+    qwen_spec = TTS_BY_ID["qwen3-tts-1.7b"]
+    assert qwen_spec.repo is not None
     t0 = t()
-    q = load("mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16")
+    q = load(qwen_spec.repo)
     print(f"qwen3-tts load {t() - t0:.2f}s speakers={q.get_supported_speakers()}")
     for interval in (0.48, 0.96):
         t0 = t()
@@ -80,90 +90,78 @@ def probe_stt():
 
     audio, sr = sf.read(WAV16, dtype="float32")
     assert sr == 16000
-    for repo in [
-        "mlx-community/parakeet-tdt-0.6b-v3",
-        "CohereLabs/cohere-transcribe-2.0-nano",
-        "CohereLabs/cohere-transcribe-2.0",
-        "mlx-community/Qwen3-ASR-0.6B-8bit",
-        "mlx-community/Qwen3-ASR-1.7B-8bit",
-        "mlx-community/whisper-large-v3-turbo",
-    ]:
+    for spec in STT_ENGINES:
+        if spec.kind != "mlx_redecode" or not spec.repo:
+            continue
         t0 = t()
-        m = load(repo)
+        m = load(spec.repo)
+        if spec.processor_repo:
+            from transformers import WhisperProcessor
+
+            m._processor = WhisperProcessor.from_pretrained(spec.processor_repo)
         load_s = t() - t0
         times = []
         for _ in range(2):
             t0 = t()
-            kw = (
-                {"language": "en"}
-                if "whisper" in repo
-                else (
-                    {"language": "en", "transcript_mode": "clean"}
-                    if "cohere" in repo
-                    else ({"language": "English"} if "Qwen3" in repo else {})
-                )
-            )
-            res = m.generate(mx.array(audio), **kw)
+            res = m.generate(mx.array(audio), **spec.gen_kwargs)
             times.append(t() - t0)
-        print(f"{repo}: load={load_s:.2f}s decode={[f'{x:.3f}' for x in times]} text={res.text.strip()!r}")
+        print(f"{spec.repo}: load={load_s:.2f}s decode={[f'{x:.3f}' for x in times]} text={res.text.strip()!r}")
         del m
         mx.clear_cache()
 
     # Nemotron true streaming
-    repo = "mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit"
-    t0 = t()
-    m = load(repo)
-    print(f"{repo}: load={t() - t0:.2f}s")
-    for kw in ({"language": "en-US"}, {}):
-        try:
-            s = m.create_streaming_session(**kw)
-        except Exception as e:  # noqa: BLE001
-            print("  session kw", kw, "failed:", e)
+    for spec in STT_ENGINES:
+        if spec.kind != "mlx_session" or not spec.repo:
             continue
-        print("  input_sample_rate", s.input_sample_rate, "kw", kw)
-        chunk = int(0.08 * 16000)
-        out = []
-        first = None
         t0 = t()
-        step_times = []
-        for i in range(0, len(audio), chunk):
-            s.feed(audio[i : i + chunk])
-            ts = t()
-            d = s.step(max_decode_tokens=8)
-            step_times.append(t() - ts)
-            if d and first is None:
-                first = (i + chunk) / 16000
-            out.extend(d)
-        s.close()
-        tail0 = t()
-        while not s.done:
-            out.extend(s.step(max_decode_tokens=8))
-        print(
-            f"  first text after {first}s of audio, mean step {1000 * np.mean(step_times):.1f}ms max {1000 * np.max(step_times):.1f}ms, close-drain {1000 * (t() - tail0):.0f}ms"
-        )
-        print("  text:", "".join(out).strip())
-        break
+        m = load(spec.repo)
+        print(f"{spec.repo}: load={t() - t0:.2f}s")
+        for kw in ({"language": "en-US"}, {}):
+            try:
+                s = m.create_streaming_session(**kw)
+            except Exception as e:  # noqa: BLE001
+                print("  session kw", kw, "failed:", e)
+                continue
+            print("  input_sample_rate", s.input_sample_rate, "kw", kw)
+            chunk = int(0.08 * 16000)
+            out = []
+            first = None
+            t0 = t()
+            step_times = []
+            for i in range(0, len(audio), chunk):
+                s.feed(audio[i : i + chunk])
+                ts = t()
+                d = s.step(max_decode_tokens=8)
+                step_times.append(t() - ts)
+                if d and first is None:
+                    first = (i + chunk) / 16000
+                out.extend(d)
+            s.close()
+            tail0 = t()
+            while not s.done:
+                out.extend(s.step(max_decode_tokens=8))
+            print(
+                f"  first text after {first}s of audio, mean step {1000 * np.mean(step_times):.1f}ms max {1000 * np.max(step_times):.1f}ms, close-drain {1000 * (t() - tail0):.0f}ms"
+            )
+            print("  text:", "".join(out).strip())
+            break
 
 
 def probe_vad():
-    from mlx_audio.vad import load
-
-    audio, _sr = sf.read(WAV16, dtype="float32")
-    v = load("mlx-community/silero-vad")
-    st = v.initial_state(sample_rate=16000)
+    audio, sr = sf.read(WAV16, dtype="float32")
+    assert sr == 16000
+    vad = SileroOnnx()
     probs = []
     t0 = t()
-    for i in range(0, len(audio) - 512, 512):
-        p, st = v.feed(audio[i : i + 512], st, sample_rate=16000)
-        mx.eval(p)
-        probs.append(float(np.array(p).reshape(-1)[0]))
+    for i in range(0, len(audio) - FRAME, FRAME):
+        probs.append(vad.prob(audio[i : i + FRAME]))
     print(f"silero: {len(probs)} frames in {1000 * (t() - t0):.0f}ms; speech frames={sum(p > 0.5 for p in probs)}")
-    s = load("mlx-community/smart-turn-v3")
+    smart = SmartTurnOnnx()
     half = audio[: len(audio) // 2]
     for name, a in (("full", audio), ("half", half)):
         t0 = t()
-        r = s.predict_endpoint(a, sample_rate=16000)
-        print(f"smart-turn {name}: p={r.probability:.3f} in {1000 * (t() - t0):.0f}ms")
+        p = smart.predict(a)
+        print(f"smart-turn {name}: p={p:.3f} in {1000 * (t() - t0):.0f}ms")
 
 
 if __name__ == "__main__":

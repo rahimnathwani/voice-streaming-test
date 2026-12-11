@@ -6,10 +6,10 @@ from app.llm import DEFAULT_SYSTEM, build_params
 MSGS = [{"role": "user", "content": "hi"}]
 
 
-@pytest.mark.parametrize("model", [m for m in LLM_MODELS if "off" in m["reasoning"]], ids=lambda m: m["id"])
+@pytest.mark.parametrize("model", [m for m in LLM_MODELS if "off" in m.reasoning], ids=lambda m: m.id)
 def test_off_uses_the_models_own_off_switch_and_no_effort(model):
-    p = build_params(model["id"], "off", True, "", MSGS)
-    assert p["thinking"] == model["off_thinking"]
+    p = build_params(model.id, "off", True, "", MSGS)
+    assert p["thinking"] == model.off_thinking
     assert "output_config" not in p
 
 

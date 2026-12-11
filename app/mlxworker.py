@@ -8,6 +8,7 @@ CPU through onnxruntime and never queue here.
 
 import asyncio
 import os
+import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -24,8 +25,10 @@ def _init_thread():
     mx.set_cache_limit(CACHE_LIMIT_MB * 2**20)
 
 
-def memory_mb() -> dict:
+def memory_mb() -> dict[str, int]:
     """MLX allocator state: live arrays, cached free buffers, peak since start."""
+    if "mlx.core" not in sys.modules:
+        return {}
     import mlx.core as mx
 
     return {
@@ -63,7 +66,7 @@ class CallStats:
     run_ms: float
 
 
-async def run(fn, *args, **kwargs):
+async def run[**P, R](fn: Callable[P, R], *args: P.args, **kwargs: P.kwargs) -> tuple[R, CallStats]:
     """Run fn on the MLX thread. Returns (result, CallStats)."""
     loop = asyncio.get_running_loop()
     submitted = time.perf_counter()

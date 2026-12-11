@@ -7,6 +7,7 @@ Engine kinds:
 """
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -17,6 +18,7 @@ import numpy as np
 
 from . import deepgram, mlxworker
 from .audio import MIC_SR, to_pcm16
+from .catalog import STTEngineSpec
 from .eventlog import EventLog
 
 PartialCb = Callable[[str], Awaitable[None]]
@@ -24,18 +26,19 @@ PartialCb = Callable[[str], Awaitable[None]]
 _MODEL_CACHE: dict[str, object] = {}  # repo -> loaded model (process-wide, MLX thread owns it)
 
 
-def _load_mlx_stt(spec: dict):
+def _load_mlx_stt(spec: STTEngineSpec):
     def load(repo: str):
         from mlx_audio.stt import load
 
         model = load(repo)
-        if spec.get("processor_repo"):
+        if spec.processor_repo:
             from transformers import WhisperProcessor
 
-            model._processor = WhisperProcessor.from_pretrained(spec["processor_repo"])
+            model._processor = WhisperProcessor.from_pretrained(spec.processor_repo)
         return model
 
-    return mlxworker.load_exclusive(_MODEL_CACHE, spec["repo"], load)
+    assert spec.repo is not None
+    return mlxworker.load_exclusive(_MODEL_CACHE, spec.repo, load)
 
 
 class STTTurn(Protocol):
@@ -69,7 +72,7 @@ class DeepgramSTT:
     delays the transcript, never the caller.
     """
 
-    def __init__(self, spec: dict, api_key: str, log: EventLog):
+    def __init__(self, spec: STTEngineSpec, api_key: str, log: EventLog):
         self.spec, self.key, self.log = spec, api_key, log
         self.ws = None
         self.reader = None
@@ -85,7 +88,7 @@ class DeepgramSTT:
 
     def url(self) -> str:
         q = {
-            "model": self.spec["model"],
+            "model": self.spec.model,
             "language": "en",
             "encoding": "linear16",
             "sample_rate": MIC_SR,
@@ -140,6 +143,8 @@ class DeepgramSTT:
                 raise RuntimeError("Deepgram STT engine is closed")
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
+            if not self.key:
+                raise ValueError("DEEPGRAM_API_KEY is not set")
             self.ws = await deepgram.open_socket(self.url(), self.key, self.log, "stt_connect")
             self.stream_samples = 0
             self.last_send = time.perf_counter()
@@ -219,9 +224,11 @@ class DeepgramSTT:
 
     async def close(self):
         self.closed = True
-        for t in (self.keepalive, self.reader, self.sender):
-            if t:
-                t.cancel()
+        tasks = [t for t in (self.keepalive, self.reader, self.sender) if t is not None]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self._fail_turns(RuntimeError("Deepgram STT engine was closed (engine switched?)"))
         if self.ws is not None:
             try:
@@ -264,6 +271,7 @@ class DeepgramTurn:
     async def finish(self) -> str:
         self.finishing = True
         self.eng.send(self, json.dumps({"type": "Finalize"}))  # queued behind this turn's audio
+        sent = done = None
         try:
             # the reply deadline starts once Finalize is on the wire, not while a reconnect holds it
             sent = asyncio.ensure_future(self.finalize_sent.wait())
@@ -274,6 +282,9 @@ class DeepgramTurn:
         except TimeoutError:
             self.eng.log.log("stt_finalize_timeout", provider="deepgram")
         finally:
+            for f in (sent, done):
+                if f is not None and not f.done():
+                    f.cancel()
             self.eng._drop(self)  # results still arriving for its audio are dropped, not misrouted
         if self.error is not None:
             raise self.error
@@ -285,7 +296,7 @@ class DeepgramTurn:
 
 # ================================================================== MLX streaming session (Nemotron)
 class MlxSessionSTT:
-    def __init__(self, spec: dict, opts: dict, log: EventLog):
+    def __init__(self, spec: STTEngineSpec, opts: dict, log: EventLog):
         self.spec, self.opts, self.log = spec, opts, log
         self.model = None
 
@@ -307,8 +318,8 @@ class MlxSessionSTT:
         self.log.log(
             "model_load",
             kind="stt",
-            engine=self.spec["id"],
-            repo=self.spec["repo"],
+            engine=self.spec.id,
+            repo=self.spec.repo,
             fresh=fresh,
             load_ms=round(load_ms),
             warmup_ms=round(warm_ms),
@@ -316,7 +327,7 @@ class MlxSessionSTT:
         )
 
     def _session_kwargs(self):
-        kw = {"language": "en-US"}
+        kw: dict[str, object] = {"language": "en-US"}
         if self.opts.get("transcription_delay_ms"):
             kw["transcription_delay_ms"] = int(self.opts["transcription_delay_ms"])
         return kw
@@ -382,7 +393,12 @@ class MlxSessionTurn:
     async def finish(self) -> str:
         self.closing = True
         self.wake.set()
-        await self.pump
+        try:
+            await self.pump
+        except asyncio.CancelledError:
+            self.pump.cancel()
+            await asyncio.gather(self.pump, return_exceptions=True)
+            raise
         s = self.session
         rest = np.concatenate(self.pending) if self.pending else None
         self.pending, self.pending_n = [], 0
@@ -401,7 +417,7 @@ class MlxSessionTurn:
         self.text = "".join(self.parts).strip()
         self.eng.log.log(
             "stt_session_stats",
-            engine=self.eng.spec["id"],
+            engine=self.eng.spec.id,
             steps=self.steps,
             step_ms_mean=round(self.step_ms_total / max(1, self.steps), 2),
             queue_wait_ms_max=round(self.wait_ms_max, 1),
@@ -412,14 +428,16 @@ class MlxSessionTurn:
 
     async def cancel(self):
         self.pump.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self.pump
 
 
 # ================================================================== MLX re-decode (pseudo-streaming)
 class MlxRedecodeSTT:
-    def __init__(self, spec: dict, opts: dict, log: EventLog):
+    def __init__(self, spec: STTEngineSpec, opts: dict, log: EventLog):
         self.spec, self.opts, self.log = spec, opts, log
         self.model = None
-        self.interval_ms = int(opts.get("redecode_ms") or spec["options"]["redecode_ms"]["default"])
+        self.interval_ms = int(opts.get("redecode_ms") or spec.default_option("redecode_ms"))
 
     async def load(self):
         def _load():
@@ -434,8 +452,8 @@ class MlxRedecodeSTT:
         self.log.log(
             "model_load",
             kind="stt",
-            engine=self.spec["id"],
-            repo=self.spec["repo"],
+            engine=self.spec.id,
+            repo=self.spec.repo,
             fresh=fresh,
             load_ms=round(load_ms),
             warmup_ms=round(warm_ms),
@@ -445,7 +463,7 @@ class MlxRedecodeSTT:
     def _decode_with(self, model, audio: np.ndarray) -> str:
         import mlx.core as mx
 
-        res = model.generate(mx.array(audio), **self.spec.get("gen_kwargs", {}))
+        res = model.generate(mx.array(audio), **self.spec.gen_kwargs)
         return (res.text or "").strip()
 
     def decode(self, audio: np.ndarray) -> str:
@@ -488,33 +506,40 @@ class MlxRedecodeTurn:
         return text
 
     async def _loop(self):
-        while True:
-            await asyncio.sleep(self.eng.interval_ms / 1000)
-            if self.n - self.decoded_n < MIC_SR * 0.15:  # need >=150 ms of new audio
-                continue
-            text = await self._decode_now("partial")
-            if text:
-                self.text = text
-                await self.on_partial(text)
+        try:
+            while True:
+                await asyncio.sleep(self.eng.interval_ms / 1000)
+                if self.n - self.decoded_n < MIC_SR * 0.15:  # need >=150 ms of new audio
+                    continue
+                text = await self._decode_now("partial")
+                if text:
+                    self.text = text
+                    await self.on_partial(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self.eng.log.error("stt_redecode_error", e, engine=self.eng.spec.id)
 
     async def finish(self) -> str:
         # A partial decode still running on the MLX thread finishes first: the thread is serial.
         self.loop_task.cancel()
+        await asyncio.gather(self.loop_task, return_exceptions=True)
         self.text = await self._decode_now("final")
         self.eng.log.log(
-            "stt_redecode_stats", engine=self.eng.spec["id"], interval_ms=self.eng.interval_ms, decodes=self.decodes
+            "stt_redecode_stats", engine=self.eng.spec.id, interval_ms=self.eng.interval_ms, decodes=self.decodes
         )
         return self.text
 
     async def cancel(self):
         self.loop_task.cancel()
+        await asyncio.gather(self.loop_task, return_exceptions=True)
 
 
-def make_stt(spec: dict, opts: dict, keys: dict, log: EventLog) -> STTEngine:
-    if spec["kind"] == "deepgram":
+def make_stt(spec: STTEngineSpec, opts: dict, keys: dict, log: EventLog) -> STTEngine:
+    if spec.kind == "deepgram":
         return DeepgramSTT(spec, keys["DEEPGRAM_API_KEY"], log)
-    if spec["kind"] == "mlx_session":
+    if spec.kind == "mlx_session":
         return MlxSessionSTT(spec, opts, log)
-    if spec["kind"] == "mlx_redecode":
+    if spec.kind == "mlx_redecode":
         return MlxRedecodeSTT(spec, opts, log)
-    raise ValueError(spec["kind"])
+    raise ValueError(spec.kind)

@@ -15,6 +15,7 @@ import numpy as np
 
 from . import deepgram, mlxworker
 from .audio import OUT_SR, from_pcm16
+from .catalog import TTSEngineSpec
 from .eventlog import EventLog
 
 _MODEL_CACHE: dict[str, object] = {}
@@ -81,14 +82,17 @@ class TTSStream(ABC):
 
 # ================================================================== local MLX engines
 class LocalTTS:
-    def __init__(self, spec: dict, voice: str, opts: dict, log: EventLog):
+    def __init__(self, spec: TTSEngineSpec, voice: str, opts: dict, log: EventLog):
         self.spec, self.voice, self.opts, self.log = spec, voice, opts, log
         self.model = None
 
     async def load(self):
+        assert self.spec.repo is not None
+        repo = self.spec.repo
+
         def _load():
             t0 = time.perf_counter()
-            m, fresh = _load_mlx_tts(self.spec["repo"])
+            m, fresh = _load_mlx_tts(repo)
             load_ms = (time.perf_counter() - t0) * 1000
             t1 = time.perf_counter()
             # several lengths, so first-call kernel compilation for common shapes happens now
@@ -105,8 +109,8 @@ class LocalTTS:
         self.log.log(
             "model_load",
             kind="tts",
-            engine=self.spec["id"],
-            repo=self.spec["repo"],
+            engine=self.spec.id,
+            repo=repo,
             voice=self.voice,
             fresh=fresh,
             load_ms=round(load_ms),
@@ -115,13 +119,12 @@ class LocalTTS:
         )
 
     def _generate(self, model, text: str):
-        kind = self.spec["kind"]
+        kind = self.spec.kind
         if kind == "kokoro":
-            return model.generate(text, voice=self.voice, speed=1.0, lang_code="a", split_pattern=r"\n+")
+            lang_code = "b" if self.voice.startswith(("bf_", "bm_")) else "a"
+            return model.generate(text, voice=self.voice, speed=1.0, lang_code=lang_code, split_pattern=r"\n+")
         if kind == "qwen3":
-            interval = float(
-                self.opts.get("streaming_interval") or self.spec["options"]["streaming_interval"]["default"]
-            )
+            interval = float(self.opts.get("streaming_interval") or self.spec.default_option("streaming_interval"))
             return model.generate(text, voice=self.voice, lang_code="english", stream=True, streaming_interval=interval)
         raise ValueError(kind)
 
@@ -174,20 +177,20 @@ class LocalTTSStream(TTSStream):
                     "tts_segment_done",
                     turn=self.turn,
                     seg=idx,
-                    engine=self.eng.spec["id"],
+                    engine=self.eng.spec.id,
                     voice=self.eng.voice,
                     chars=len(text),
                     chunks=n_chunks,
                     audio_ms=round(audio_ms),
                     gen_run_ms=round(run_ms),
-                    first_audio_ms=first_ms and round(first_ms, 1),
+                    first_audio_ms=round(first_ms, 1) if first_ms is not None else None,
                     total_ms=round((time.perf_counter() - t_submit) * 1000),
                     rtf=round(run_ms / audio_ms, 3) if audio_ms else None,
                     queue_wait_ms_max=round(wait_ms_max, 1),
                     cancelled=self.cancelled,
                 )
         except Exception as e:  # noqa: BLE001
-            self.log.error("tts_error", e, turn=self.turn, engine=self.eng.spec["id"])
+            self.log.error("tts_error", e, turn=self.turn, engine=self.eng.spec.id)
             self.fail(e)
         else:
             self.out.put_nowait(None)
@@ -200,7 +203,7 @@ class LocalTTSStream(TTSStream):
 
 # ================================================================== Deepgram Aura-2
 class DeepgramTTS:
-    def __init__(self, spec: dict, voice: str, api_key: str, log: EventLog):
+    def __init__(self, spec: TTSEngineSpec, voice: str, api_key: str, log: EventLog):
         self.spec, self.voice, self.key, self.log = spec, voice, api_key, log
         self.ws = None
         self.reader = None
@@ -224,6 +227,8 @@ class DeepgramTTS:
                 raise RuntimeError("Deepgram TTS engine is closed")
             if self.ws is not None and self.ws.state.name == "OPEN":
                 return
+            if not self.key:
+                raise ValueError("DEEPGRAM_API_KEY is not set")
             self.ws = await deepgram.open_socket(self.url(), self.key, self.log, "tts_connect")
             self.clearing = False  # a Clear sent on the old socket will never be answered on this one
             self.reader = asyncio.create_task(self._read(self.ws))
@@ -274,12 +279,14 @@ class DeepgramTTS:
 
     async def send(self, obj: dict):
         await self.ensure_connected()
+        ws = self.ws
         if obj.get("type") == "Flush":
             now = time.perf_counter()
             self.flush_times = [t for t in self.flush_times if now - t < 60] + [now]
             if len(self.flush_times) > 18:
                 self.log.log("tts_flush_rate_high", flushes_last_60s=len(self.flush_times))
-        await self.ws.send(json.dumps(obj))
+        await ws.send(json.dumps(obj))
+        return ws
 
     def open(self, turn: int) -> "DeepgramTTSStream":
         self.stream = DeepgramTTSStream(self, turn)
@@ -287,8 +294,9 @@ class DeepgramTTS:
 
     async def close(self):
         self.closed = True
-        if self.reader:
+        if self.reader is not None:
             self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
         if self.ws is not None:
             try:
                 await self.ws.send(json.dumps({"type": "Close"}))
@@ -319,9 +327,10 @@ class DeepgramTTSStream(TTSStream):
                     return
                 idx, text = item
                 self.pushed.append((idx, text, time.perf_counter()))
-                await self.eng.send({"type": "Speak", "text": text})
-                self.sockets.add(self.eng.ws)
-                await self.eng.send({"type": "Flush"})
+                ws = await self.eng.send({"type": "Speak", "text": text})
+                self.sockets.add(ws)
+                ws = await self.eng.send({"type": "Flush"})
+                self.sockets.add(ws)
         except Exception as e:  # noqa: BLE001
             self.log.error("tts_error", e, turn=self.turn, engine="deepgram-aura-2")
             self.fail(e)
@@ -386,16 +395,18 @@ class DeepgramTTSStream(TTSStream):
             return
         self.cancelled = True
         self.sender.cancel()
-        self.eng.clearing = True
-        try:
-            await self.eng.send({"type": "Clear"})
-        except Exception as e:  # noqa: BLE001
-            self.log.error("tts_clear_error", e)
-            self.eng.clearing = False
+        await asyncio.gather(self.sender, return_exceptions=True)
+        if self.sockets and getattr(getattr(self.eng.ws, "state", None), "name", None) == "OPEN":
+            self.eng.clearing = True
+            try:
+                await self.eng.send({"type": "Clear"})
+            except Exception as e:  # noqa: BLE001
+                self.log.error("tts_clear_error", e)
+                self.eng.clearing = False
         self.out.put_nowait(None)
 
 
-def make_tts(spec: dict, voice: str, opts: dict, keys: dict, log: EventLog) -> TTSEngine:
-    if spec["kind"] == "deepgram":
+def make_tts(spec: TTSEngineSpec, voice: str, opts: dict, keys: dict, log: EventLog) -> TTSEngine:
+    if spec.kind == "deepgram":
         return DeepgramTTS(spec, voice, keys["DEEPGRAM_API_KEY"], log)
     return LocalTTS(spec, voice, opts, log)

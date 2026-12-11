@@ -11,14 +11,20 @@ import resource
 from . import mlxworker
 from .eventlog import EventLog
 
-_PAGE = 16384  # bytes per VM page on Apple Silicon
+_PAGE = resource.getpagesize()
 
 
 async def _vm_stat() -> tuple[int | None, int | None]:
     """(swap-ins since boot, pages held in the compressor), or Nones if vm_stat fails."""
+    p = None
     try:
         p = await asyncio.create_subprocess_exec("vm_stat", stdout=asyncio.subprocess.PIPE)
         out = (await p.communicate())[0].decode()
+    except asyncio.CancelledError:
+        if p is not None and p.returncode is None:
+            p.kill()
+            await p.wait()
+        raise
     except OSError:
         return None, None
     vals = {}
@@ -42,7 +48,7 @@ async def watch(log: EventLog, every_s: float = 5.0) -> None:
             "sys_mem",
             majflt=ru.ru_majflt - prev_flt,
             swapins=None if swapins is None or prev_swapins is None else swapins - prev_swapins,
-            compressed_mb=compressed and round(compressed * _PAGE / 2**20),
+            compressed_mb=round(compressed * _PAGE / 2**20) if compressed is not None else None,
             load1=round(os.getloadavg()[0], 2),
             maxrss_mb=round(ru.ru_maxrss / 2**20),
             **mlxworker.memory_mb(),

@@ -5,11 +5,18 @@ delay speech detection, endpointing, or barge-in. The session drives this frame 
 (512 samples = 32 ms at 16 kHz).
 """
 
-from dataclasses import dataclass
+import asyncio
+import math
+import time
+from dataclasses import dataclass, fields
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .audio import MIC_SR
+
+if TYPE_CHECKING:
+    from .eventlog import EventLog
 
 FRAME = 512
 _SR_INPUT = np.array(MIC_SR, dtype=np.int64)
@@ -46,9 +53,10 @@ class SileroOnnx:
         self.ctx = np.zeros(64, np.float32)
 
     def prob(self, frame: np.ndarray) -> float:
-        x = np.concatenate([self.ctx, frame.astype(np.float32)])[None, :]
+        f32 = frame.astype(np.float32, copy=False)
+        x = np.concatenate([self.ctx, f32])[None, :]
         out, self.state = self.sess.run(None, {"input": x, "state": self.state, "sr": _SR_INPUT})
-        self.ctx = frame[-64:].astype(np.float32)
+        self.ctx = f32[-64:]
         return float(out.reshape(-1)[0])
 
 
@@ -75,7 +83,7 @@ class SmartTurnOnnx:
 
     def predict(self, audio: np.ndarray) -> float:
         n = 8 * MIC_SR
-        x = audio[-n:].astype(np.float32)
+        x = audio[-n:].astype(np.float32, copy=False)
         if len(x) < n:
             x = np.pad(x, (n - len(x), 0))
         f = self.fe(
@@ -89,6 +97,53 @@ class SmartTurnOnnx:
         ).input_features.astype(np.float32)
         out = self.sess.run(None, {"input_features": f})
         return float(np.asarray(out[0]).reshape(-1)[0])
+
+
+# Process-wide Smart Turn model (stateless). Silero VAD is per session (recurrent state).
+_SMART: SmartTurnOnnx | None = None
+_models_lock = asyncio.Lock()
+
+
+async def load_shared_models(log: "EventLog | None" = None) -> None:
+    """Load Smart Turn and the shared Silero VAD ONNX session off the event loop, once per process."""
+    global _SMART
+    async with _models_lock:
+        if _SMART is not None:
+            return
+        t0 = time.perf_counter()
+
+        def _load():
+            smart = SmartTurnOnnx()
+            SileroOnnx.load_session()
+            return smart
+
+        _SMART = await asyncio.to_thread(_load)
+        if log is not None:
+            log.log(
+                "model_load",
+                kind="turn_taking",
+                repo=[SmartTurnOnnx.REPO, SileroOnnx.REPO],
+                load_ms=round((time.perf_counter() - t0) * 1000),
+            )
+
+
+def get_smart_turn() -> SmartTurnOnnx:
+    if _SMART is None:
+        raise RuntimeError("Shared turn-taking models have not been loaded")
+    return _SMART
+
+
+_BOUNDS: dict[str, tuple[float, float, bool]] = {
+    # field -> (min, max, allow_equal_min)
+    "vad_threshold": (0.0, 1.0, True),
+    "min_speech_ms": (0, 10_000, False),
+    "pause_ms": (0, 10_000, True),
+    "smart_turn_threshold": (0.0, 1.0, True),
+    "max_silence_ms": (0, 60_000, False),
+    "barge_in_threshold": (0.0, 1.0, True),
+    "barge_in_ms": (0, 10_000, False),
+    "preroll_ms": (0, 10_000, True),
+}
 
 
 @dataclass
@@ -105,11 +160,28 @@ class TurnParams:
     preroll_ms: int = 320  # audio before the detected speech onset that is sent to STT
 
     @classmethod
-    def from_dict(cls, d: dict) -> "TurnParams":
+    def from_dict(cls, d: dict | None) -> "TurnParams":
         p = cls()
-        for k, v in (d or {}).items():
-            if hasattr(p, k):
-                setattr(p, k, type(getattr(p, k))(v))
+        if not d:
+            return p
+        valid_fields = {f.name: type(getattr(p, f.name)) for f in fields(cls)}
+        for k, v in d.items():
+            typ = valid_fields.get(k)
+            if typ is None:
+                continue
+            if isinstance(v, bool):
+                raise ValueError(f"Invalid turn parameter {k}: boolean not allowed")
+            try:
+                val = typ(v)
+            except (TypeError, ValueError) as e:
+                raise ValueError(f"Invalid turn parameter {k}: {v!r}") from e
+            if isinstance(val, float) and not math.isfinite(val):
+                raise ValueError(f"Invalid turn parameter {k}: must be finite")
+            lo, hi, allow_eq = _BOUNDS[k]
+            if (val < lo if allow_eq else val <= lo) or val > hi:
+                op = ">=" if allow_eq else ">"
+                raise ValueError(f"Turn parameter {k} must be {op} {lo} and <= {hi}")
+            setattr(p, k, val)
         return p
 
 

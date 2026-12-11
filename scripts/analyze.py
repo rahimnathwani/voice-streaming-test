@@ -57,7 +57,14 @@ def load(path: Path) -> list[dict]:
 def sessions(args) -> list[Path]:
     files = sorted(LOG_DIR.glob("*.jsonl"))
     if args.session:
-        files = [f for f in files if args.session in f.name] or [Path(args.session)]
+        matched = [f for f in files if args.session in f.name]
+        if matched:
+            files = matched
+        else:
+            p = Path(args.session)
+            if not p.exists():
+                raise SystemExit(f"session not found: {args.session}")
+            files = [p]
     if args.last:
         files = files[-args.last :]
     return files

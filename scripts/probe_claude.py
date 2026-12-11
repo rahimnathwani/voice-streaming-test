@@ -7,28 +7,27 @@ Results are recorded in app/catalog.py (LLM_MODELS) and README.md. Calls the API
 
 import asyncio
 import json
+import sys
 import time
 from pathlib import Path
 
-import anthropic
-from dotenv import load_dotenv
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
-load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+import anthropic  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
 
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
-EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-# how each model is asked to not think; None = no such option is known, probe "disabled"
-OFF = {
-    "claude-opus-5-5": None,
-    "claude-sonnet-5-5": {"type": "between_tools"},
-    "claude-haiku-5-5": {"type": "disabled"},
-}
+from app.catalog import EFFORTS, LLM_MODELS, LLMModel  # noqa: E402
+from app.llm import FALLBACK_BETA  # noqa: E402
+
+load_dotenv(ROOT / ".env")
+
 PROMPT = [{"role": "user", "content": "In one short sentence: why is the sky blue?"}]
 
-client = anthropic.AsyncAnthropic()
 
-
-async def probe(model: str, thinking: dict, effort: str | None, use_fallback: bool) -> dict:
+async def probe(
+    client: anthropic.AsyncAnthropic, model: str, thinking: dict, effort: str | None, use_fallback: bool
+) -> dict:
     kw: dict = {"model": model, "max_tokens": 2000, "messages": PROMPT, "thinking": thinking}
     if effort:
         kw["output_config"] = {"effort": effort}
@@ -62,8 +61,8 @@ async def probe(model: str, thinking: dict, effort: str | None, use_fallback: bo
     }
 
 
-def combos(model: str) -> list[tuple[str, dict, str | None]]:
-    off = OFF[model] or {"type": "disabled"}
+def combos(model: LLMModel) -> list[tuple[str, dict, str | None]]:
+    off = model.off_thinking or {"type": "disabled"}
     out = [("off", off, None)]
     out += [(e, {"type": "adaptive", "display": "summarized"}, e) for e in EFFORTS]
     out += [("off+low", off, "low"), ("off+xhigh", off, "xhigh")]
@@ -72,12 +71,15 @@ def combos(model: str) -> list[tuple[str, dict, str | None]]:
 
 
 async def main():
-    for model in OFF:
-        use_fallback = model != "claude-haiku-5-5"  # Haiku has no server-side fallback
-        cs = combos(model)
-        results = await asyncio.gather(*(probe(model, th, ef, use_fallback) for _, th, ef in cs))
-        for (name, _, _), r in zip(cs, results, strict=True):
-            print(f"{model:18} {name:16} {json.dumps(r)}", flush=True)
+    client = anthropic.AsyncAnthropic()
+    try:
+        for model in LLM_MODELS:
+            cs = combos(model)
+            results = await asyncio.gather(*(probe(client, model.id, th, ef, model.fallbacks) for _, th, ef in cs))
+            for (name, _, _), r in zip(cs, results, strict=True):
+                print(f"{model.id:18} {name:16} {json.dumps(r)}", flush=True)
+    finally:
+        await client.close()
 
 
 if __name__ == "__main__":

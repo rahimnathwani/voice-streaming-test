@@ -5,7 +5,8 @@ class MicProcessor extends AudioWorkletProcessor {
     super();
     this.ratio = sampleRate / 16000; // e.g. 3 at 48 kHz
     this.pos = 0; // fractional read position into the input stream
-    this.carry = new Float32Array(0);
+    this.buf = new Float32Array(512);
+    this.bufLen = 0;
     this.out = new Int16Array(320); // 20 ms @ 16 kHz
     this.outN = 0;
     this.levelAcc = 0;
@@ -15,14 +16,18 @@ class MicProcessor extends AudioWorkletProcessor {
   process(inputs) {
     const ch = inputs[0] && inputs[0][0];
     if (!ch) return true;
-    // concatenate carry + new input
-    const buf = new Float32Array(this.carry.length + ch.length);
-    buf.set(this.carry, 0);
-    buf.set(ch, this.carry.length);
+    const total = this.bufLen + ch.length;
+    if (total > this.buf.length) {
+      const grown = new Float32Array(total * 2);
+      grown.set(this.buf.subarray(0, this.bufLen), 0);
+      this.buf = grown;
+    }
+    const buf = this.buf;
+    buf.set(ch, this.bufLen);
     const r = this.ratio;
     let p = this.pos;
     // box-filter average over each output sample's input window (cheap anti-aliasing)
-    while (p + r <= buf.length) {
+    while (p + r <= total) {
       const a = Math.floor(p);
       const b = Math.floor(p + r);
       let s = 0;
@@ -43,7 +48,9 @@ class MicProcessor extends AudioWorkletProcessor {
       p += r;
     }
     const keepFrom = Math.floor(p);
-    this.carry = buf.slice(keepFrom);
+    const rem = total - keepFrom;
+    if (rem > 0) buf.copyWithin(0, keepFrom, total);
+    this.bufLen = rem;
     this.pos = p - keepFrom;
     return true;
   }
@@ -53,7 +60,8 @@ class PlayerProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.queue = []; // Float32Array chunks for the current turn
-    this.offset = 0; // read offset into queue[0]
+    this.head = 0; // cursor into queue
+    this.offset = 0; // read offset into queue[head]
     this.turn = -1;
     this.played = 0;
     this.ended = false;
@@ -66,6 +74,7 @@ class PlayerProcessor extends AudioWorkletProcessor {
 
   reset(turn) {
     this.queue = [];
+    this.head = 0;
     this.offset = 0;
     this.turn = turn;
     this.played = 0;
@@ -81,7 +90,7 @@ class PlayerProcessor extends AudioWorkletProcessor {
       this.queue.push(m.samples);
     } else if (m.type === "end") {
       if (m.turn === this.turn) this.ended = true;
-      if (m.turn === this.turn && this.started && this.queue.length === 0) this.drained();
+      if (m.turn === this.turn && this.started && this.head >= this.queue.length) this.drained();
     } else if (m.type === "clear") {
       this.cleared.add(m.turn);
       if (this.cleared.size > 32) this.cleared.delete(this.cleared.values().next().value);
@@ -101,16 +110,20 @@ class PlayerProcessor extends AudioWorkletProcessor {
   process(_inputs, outputs) {
     const out = outputs[0][0];
     let i = 0;
-    while (i < out.length && this.queue.length) {
-      const head = this.queue[0];
-      const n = Math.min(out.length - i, head.length - this.offset);
-      out.set(head.subarray(this.offset, this.offset + n), i);
+    while (i < out.length && this.head < this.queue.length) {
+      const chunk = this.queue[this.head];
+      const n = Math.min(out.length - i, chunk.length - this.offset);
+      out.set(chunk.subarray(this.offset, this.offset + n), i);
       i += n;
       this.offset += n;
-      if (this.offset >= head.length) {
-        this.queue.shift();
+      if (this.offset >= chunk.length) {
+        this.queue[this.head++] = null;
         this.offset = 0;
       }
+    }
+    if (this.head >= this.queue.length && this.queue.length > 0) {
+      this.queue = [];
+      this.head = 0;
     }
     if (i > 0) {
       if (!this.started) {
@@ -127,7 +140,7 @@ class PlayerProcessor extends AudioWorkletProcessor {
     if (i < out.length) {
       out.fill(0, i);
       if (this.started && this.turn >= 0) {
-        if (this.ended && this.queue.length === 0) this.drained();
+        if (this.ended && this.head >= this.queue.length) this.drained();
         else if (!this.starved) {
           this.starved = true;
           this.starvedAt = currentFrame + i;

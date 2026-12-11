@@ -131,46 +131,54 @@ async def run(
                     results["log"] = m["log"]
 
         rt = asyncio.create_task(reader())
-        t0 = time.perf_counter()
-        while len(ready) < 2 and time.perf_counter() - t0 < 120:
-            await asyncio.sleep(0.1)
-        await ws.send(json.dumps({"type": "start"}))
-        await asyncio.sleep(0.3)
+        try:
+            t0 = time.perf_counter()
+            while len(ready) < 2 and time.perf_counter() - t0 < 120:
+                await asyncio.sleep(0.1)
+            await ws.send(json.dumps({"type": "start"}))
+            await asyncio.sleep(0.3)
 
-        async def stream(audio):
-            frame = 320
-            t_start = time.perf_counter()
-            for i in range(0, len(audio), frame):
-                chunk = audio[i : i + frame]
-                await ws.send((np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes())
-                target = t_start + (i + frame) / 16000
-                await asyncio.sleep(max(0, target - time.perf_counter()))
+            async def stream(audio):
+                frame = 320
+                t_start = time.perf_counter()
+                for i in range(0, len(audio), frame):
+                    chunk = audio[i : i + frame]
+                    await ws.send((np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes())
+                    target = t_start + (i + frame) / 16000
+                    await asyncio.sleep(max(0, target - time.perf_counter()))
 
-        silence = np.zeros(16000, np.float32)
-        await stream(np.concatenate([silence, utt]))
-        if barge_in:
-            # keep "silence" flowing until reply audio is playing, then talk over it
-            while not any(p["t_first"] for p in play.values()):
-                await stream(np.zeros(1600, np.float32))
-            await stream(np.zeros(int(1.0 * 16000), np.float32))
-            await stream(utt)
-        # keep feeding silence until the reply to the last transcribed turn is finished. Counting
-        # finished turns isn't enough: a fast reply can play during the utterance's pause and be
-        # interrupted by its second half, which then needs its own reply.
-        t_wait = time.perf_counter()
-        final_outcomes = ("completed", "interrupted", "no_audio", "drain_timeout")
+            silence = np.zeros(16000, np.float32)
+            await stream(np.concatenate([silence, utt]))
+            if barge_in:
+                # keep "silence" flowing until reply audio is playing, then talk over it
+                t_play = time.perf_counter()
+                while not any(p["t_first"] for p in play.values()) and time.perf_counter() - t_play < 30:
+                    await stream(np.zeros(1600, np.float32))
+                if any(p["t_first"] for p in play.values()):
+                    await stream(np.zeros(int(1.0 * 16000), np.float32))
+                    await stream(utt)
+            # keep feeding silence until the reply to the last transcribed turn is finished. Counting
+            # finished turns isn't enough: a fast reply can play during the utterance's pause and be
+            # interrupted by its second half, which then needs its own reply.
+            t_wait = time.perf_counter()
+            final_outcomes = ("completed", "interrupted", "no_audio", "drain_timeout", "tts_error", "error")
 
-        def settled() -> bool:
-            if not results["final_turns"]:
-                return False
-            last = max(results["final_turns"])
-            return any(m["turn"] == last and m["outcome"] in final_outcomes for m in results["metrics"])
+            def settled() -> bool:
+                if not results["final_turns"]:
+                    return False
+                last = max(results["final_turns"])
+                return any(m["turn"] == last and m["outcome"] in final_outcomes for m in results["metrics"])
 
-        while not settled() and time.perf_counter() - t_wait < 60:
-            await stream(np.zeros(3200, np.float32))
-        await ws.send(json.dumps({"type": "stop"}))
-        await asyncio.sleep(0.3)
-        rt.cancel()
+            while not settled() and time.perf_counter() - t_wait < 60:
+                await stream(np.zeros(3200, np.float32))
+            await ws.send(json.dumps({"type": "stop"}))
+            await asyncio.sleep(0.3)
+        finally:
+            for task in list(drains):
+                task.cancel()
+            await asyncio.gather(*drains, return_exceptions=True)
+            rt.cancel()
+            await asyncio.gather(rt, return_exceptions=True)
     return results
 
 
@@ -186,13 +194,16 @@ async def main():
     a = ap.parse_args()
     combos = [(a.stt, a.tts)]
     if a.matrix:
-        stts = [e["id"] for e in STT_ENGINES]
-        ttss = [e["id"] for e in TTS_ENGINES]
+        stts = [e.id for e in STT_ENGINES]
+        ttss = [e.id for e in TTS_ENGINES]
         combos = [(s, "kokoro-82m") for s in stts] + [("nemotron-3.5-streaming", t) for t in ttss if t != "kokoro-82m"]
     summary = []
+    any_errors = False
     for stt, tts in combos:
         print(f"=== STT={stt} TTS={tts} LLM={a.model}/{a.reasoning}")
         r = await run(a.wav, stt, tts, a.model, a.reasoning, a.barge_in)
+        if r["errors"]:
+            any_errors = True
         for m in r["metrics"]:
             summary.append(
                 (
@@ -210,6 +221,8 @@ async def main():
     print("\nSTT | TTS | turn | outcome | v2v | stt_final | ttft | tts_first")
     for row in summary:
         print(" | ".join(str(x) for x in row))
+    if any_errors:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
