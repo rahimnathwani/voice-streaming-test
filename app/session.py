@@ -24,7 +24,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from . import catalog, gcmon, sysmon
 from .audio import MIC_SR, OUT_SR, to_pcm16
 from .eventlog import EventLog, environment_info
-from .llm import DEFAULT_SYSTEM, Claude, build_params
+from .llm import DEFAULT_SYSTEM, LLMClient, build_params
 from .metrics import ms, turn_metrics
 from .micframes import Frame, MicFrames
 from .segmenter import Segmenter
@@ -104,7 +104,7 @@ class Session:
         self.stt_key = None
         self.tts: TTSEngine | None = None
         self.tts_key = None
-        self.claude = Claude()
+        self.llm = LLMClient(keys)
         self.messages: list[dict] = []
         self.audio_q: asyncio.Queue = asyncio.Queue()
         self.running = False
@@ -157,7 +157,7 @@ class Session:
             reasoning = llm.get("reasoning")
             llm_spec = catalog.LLM_BY_ID.get(model)
             if llm_spec is None:
-                return await self.send({"type": "error", "message": "Choose a Claude model."})
+                return await self.send({"type": "error", "message": "Choose an LLM model."})
             if reasoning not in llm_spec.reasoning:
                 return await self.send({"type": "error", "message": f"Choose a reasoning level valid for {model}."})
             try:
@@ -304,7 +304,7 @@ class Session:
 
     async def close(self):
         await self.stop()
-        await self.claude.close()
+        await self.llm.close()
         for eng in (self.stt, self.tts):
             if eng:
                 try:
@@ -653,6 +653,8 @@ class Session:
                 tts_stream.push(idx, s)
 
         async def on_thinking(d: str):
+            if not llm_cfg.get("show_thinking"):
+                return
             r.thinking += d
             await self.send({"type": "llm_thinking", "turn": r.n, "delta": d})
 
@@ -663,7 +665,7 @@ class Session:
 
         async def llm_side():
             try:
-                r.llm_result = await self.claude.stream(params, on_thinking, on_text, r.marks)
+                r.llm_result = await self.llm.stream(params, on_thinking, on_text, r.marks)
                 push(seg.flush())
                 res = r.llm_result
                 self.log.log(
@@ -685,7 +687,9 @@ class Session:
                     {"type": "llm_done", "turn": r.n, "stop_reason": res["stop_reason"], "usage": res["usage"]}
                 )
                 if res["stop_reason"] == "refusal":
-                    await self.send({"type": "error", "message": "Claude declined this request (stop_reason=refusal)."})
+                    await self.send(
+                        {"type": "error", "message": "The model declined this request (stop_reason=refusal)."}
+                    )
             except asyncio.CancelledError:
                 self.log.log(
                     "llm_cancelled", turn=r.n, text_so_far=r.text, ms_since_request=ms(r.marks, "request", None)
@@ -694,7 +698,7 @@ class Session:
             except Exception as e:  # noqa: BLE001
                 r.llm_failed = True
                 self.log.error("llm_error", e, turn=r.n, request_id=r.marks.get("request_id"))
-                await self.send({"type": "error", "message": f"Claude error: {e}"})
+                await self.send({"type": "error", "message": f"LLM error: {e}"})
             finally:
                 tts_stream.end()
 

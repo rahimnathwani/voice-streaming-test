@@ -160,7 +160,7 @@ def environment_info() -> dict:
     import importlib.metadata as md
 
     vers = {}
-    for pkg in ("mlx", "mlx-audio", "anthropic", "websockets", "fastapi", "uvicorn", "numpy"):
+    for pkg in ("mlx", "mlx-audio", "anthropic", "httpx", "websockets", "fastapi", "uvicorn", "numpy"):
         try:
             vers[pkg] = md.version(pkg)
         except md.PackageNotFoundError:

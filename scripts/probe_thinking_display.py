@@ -27,7 +27,7 @@ QUESTIONS = [
     "If a train leaves at 3:40 and the trip takes 2 hours 35 minutes, when does it arrive? One sentence.",
     "Give me one surprising fact about octopuses, briefly.",
 ]
-MODELS = [m.id for m in LLM_MODELS]
+MODELS = [m.id for m in LLM_MODELS if m.provider == "anthropic"]
 EFFORT = "high"
 REPS = 2
 

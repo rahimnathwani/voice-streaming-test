@@ -94,6 +94,8 @@ const TURN_INPUT_BOUNDS = {
   preroll_ms: [0, 10000],
 };
 
+const PROVIDER_LABELS = { anthropic: "Anthropic", openai: "OpenAI", deepseek: "DeepSeek" };
+
 async function init() {
   try {
     const res = await fetch("/api/catalog");
@@ -105,7 +107,18 @@ async function init() {
   }
   const s = saved();
 
-  for (const m of CAT.llm_models) opt($("llm-model"), m.id, m.label);
+  const groups = new Map();
+  for (const m of CAT.llm_models) {
+    const prov = m.provider || "other";
+    let g = groups.get(prov);
+    if (!g) {
+      g = document.createElement("optgroup");
+      g.label = PROVIDER_LABELS[prov] || prov;
+      groups.set(prov, g);
+      $("llm-model").appendChild(g);
+    }
+    opt(g, m.id, m.label);
+  }
   // Model and reasoning are never restored: both must be chosen explicitly each time.
   $("llm-thinking").checked = !!s.llm?.show_thinking;
 
@@ -213,7 +226,7 @@ function updateButtons() {
   const ok = configValid() && ws && ws.readyState === 1;
   $("btn-start").disabled = !ok || running || starting;
   $("btn-stop").disabled = !running;
-  $("btn-start").title = configValid() ? "" : "Choose a Claude model and a reasoning level first";
+  $("btn-start").title = configValid() ? "" : "Choose a model and a reasoning level first";
 }
 
 // ------------------------------------------------------------------ websocket

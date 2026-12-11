@@ -20,7 +20,10 @@ def test_http_routes_and_websocket_validation(monkeypatch):
 
         cat = client.get("/api/catalog")
         assert cat.status_code == 200
-        assert cat.json() == {**public_catalog(), "default_system_prompt": DEFAULT_SYSTEM}
+        body = cat.json()
+        assert body == {**public_catalog(), "default_system_prompt": DEFAULT_SYSTEM}
+        ids = {m["id"] for m in body["llm_models"]}
+        assert {"claude-haiku-5-5", "gpt-5.4-mini", "deepseek-flash"} <= ids
 
         with client.websocket_connect("/ws") as ws:
             hello = ws.receive_json()
@@ -39,4 +42,4 @@ def test_http_routes_and_websocket_validation(monkeypatch):
             assert "Invalid config" in ws.receive_json()["message"]
 
             ws.send_json({"type": "config", "config": {"llm": {"model": "unknown", "reasoning": "off"}}})
-            assert "Choose a Claude model" in ws.receive_json()["message"]
+            assert "Choose an LLM model" in ws.receive_json()["message"]

@@ -62,9 +62,9 @@ class FakeTTS:
         pass
 
 
-class FakeClaude:
-    def __init__(self, reply: str):
-        self.reply, self.requests = reply, []
+class FakeLLM:
+    def __init__(self, reply: str, thinking: str = ""):
+        self.reply, self.thinking, self.requests = reply, thinking, []
 
     async def close(self):
         pass
@@ -72,6 +72,9 @@ class FakeClaude:
     async def stream(self, params, on_thinking, on_text, marks):
         self.requests.append(params)
         marks["request"] = time.perf_counter()
+        if self.thinking:
+            marks.setdefault("first_thinking", time.perf_counter())
+            await on_thinking(self.thinking)
         for word in self.reply.split(" "):
             marks.setdefault("first_text", time.perf_counter())
             await on_text(word + " ")
@@ -88,7 +91,7 @@ class FakeClaude:
 def make_session(reply="First part here. Second part there.") -> Session:
     s = Session(FakeWS(), {})
     s.cfg, s.running = CFG, True
-    s.tts, s.claude = FakeTTS(), FakeClaude(reply)
+    s.tts, s.llm = FakeTTS(), FakeLLM(reply)
     return s
 
 
@@ -116,11 +119,11 @@ def test_reply_is_sent_when_the_follow_up_turn_is_only_noise():
         first = user_turn(s, 1, "what's the weather")
         s.user_turn = user_turn(s, 2, "")  # user (or a cough) already started another turn
         await s._finish_user_turn(first, "smart_turn", time.perf_counter())
-        assert s.claude.requests == []  # deferred to the next turn
+        assert s.llm.requests == []  # deferred to the next turn
         noise, s.user_turn = s.user_turn, None
         await s._finish_user_turn(noise, "smart_turn", time.perf_counter())
-        await wait_for(lambda: s.claude.requests)
-        assert s.claude.requests[0]["messages"] == [{"role": "user", "content": "what's the weather"}]
+        await wait_for(lambda: s.llm.requests)
+        assert s.llm.requests[0]["messages"] == [{"role": "user", "content": "what's the weather"}]
         await s.close()
 
     run(go())
@@ -134,8 +137,8 @@ def test_merged_follow_up_produces_one_reply_with_both_parts():
         follow, s.user_turn = s.user_turn, None
         follow.stt.text = "about Paris"
         await s._finish_user_turn(follow, "smart_turn", time.perf_counter())
-        await wait_for(lambda: s.claude.requests)
-        assert s.claude.requests[0]["messages"] == [{"role": "user", "content": "tell me about Paris"}]
+        await wait_for(lambda: s.llm.requests)
+        assert s.llm.requests[0]["messages"] == [{"role": "user", "content": "tell me about Paris"}]
         await s.close()
 
     run(go())
@@ -153,11 +156,11 @@ def test_out_of_order_finishing_turns_commit_chronologically():
         # turn 2's STT returns before turn 1's
         gate2.set()
         await asyncio.sleep(0.02)
-        assert s.claude.requests == []
+        assert s.llm.requests == []
         gate1.set()
-        await wait_for(lambda: s.claude.requests)
-        assert s.claude.requests[0]["messages"] == [{"role": "user", "content": "first part second part"}]
-        assert len(s.claude.requests) == 1
+        await wait_for(lambda: s.llm.requests)
+        assert s.llm.requests[0]["messages"] == [{"role": "user", "content": "first part second part"}]
+        assert len(s.llm.requests) == 1
         await s.close()
 
     run(go())
@@ -170,7 +173,7 @@ def test_stop_while_transcribing_never_calls_claude():
         await s._close_user_turn("smart_turn")
         await asyncio.sleep(0.01)
         await s.stop()
-        assert not s.finishing and s.claude.requests == []
+        assert not s.finishing and s.llm.requests == []
         await s.close()
 
     run(go())
@@ -272,7 +275,7 @@ def test_a_heard_reply_is_never_followed_by_a_request_ending_in_an_assistant_mes
         s = make_session()
         s.messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello…"}]
         await s._start_response(user_turn(s, 2, ""), time.perf_counter(), time.perf_counter())
-        assert s.response is None and s.claude.requests == []
+        assert s.response is None and s.llm.requests == []
         await s.close()
 
     run(go())
@@ -380,7 +383,7 @@ def test_turn_taking_from_vad_frames_through_resume_and_barge_in(monkeypatch):
         await s.on_client_event({"event": "playback_stopped", "turn": r.n, "played_samples": SEG_SAMPLES})
         await wait_for(lambda: r.finalized)
         assert s.messages[1:] == [{"role": "assistant", "content": "One.…"}]
-        assert len(s.claude.requests) == 2  # the first, resumed-over reply was cancelled before audio
+        assert len(s.llm.requests) == 2  # the first, resumed-over reply was cancelled before audio
         await s.close()
 
     run(go())
@@ -451,7 +454,7 @@ def test_reset_cancels_finishing_and_open_turns():
         s.user_turn = user_turn(s, 2, "more speech")
         await asyncio.sleep(0.01)
         await s.reset_conversation()
-        assert not s.finishing and s.user_turn is None and s.messages == [] and s.claude.requests == []
+        assert not s.finishing and s.user_turn is None and s.messages == [] and s.llm.requests == []
         await s.close()
 
     run(go())
@@ -499,7 +502,7 @@ def test_a_reply_that_crashes_is_finalized_not_left_active():
     run(go())
 
 
-class FailingClaude(FakeClaude):
+class FailingLLM(FakeLLM):
     async def stream(self, params, on_thinking, on_text, marks):
         raise RuntimeError("API unavailable")
 
@@ -507,12 +510,45 @@ class FailingClaude(FakeClaude):
 def test_llm_error_finalizes_with_llm_error_outcome():
     async def go():
         s = make_session()
-        s.claude = FailingClaude("")
+        s.llm = FailingLLM("")
         await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
         await wait_for(lambda: any(m.get("type") == "turn_metrics" for m in s.ws.sent))
         tm = next(m for m in s.ws.sent if m.get("type") == "turn_metrics")
         assert tm["outcome"] == "llm_error"
         assert s.state == "listening"
+        await s.close()
+
+    run(go())
+
+
+def test_show_thinking_false_suppresses_thinking_events():
+    async def go():
+        s = make_session()
+        s.cfg = {
+            "llm": {"model": "deepseek-flash", "reasoning": "high", "show_thinking": False},
+            "stt": {"id": "deepgram-nova-3"},
+            "tts": {"id": "deepgram-aura-2"},
+        }
+        s.llm = FakeLLM("Done.", thinking="secret reasoning")
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        await wait_for(lambda: s.response is not None and s.response.generation_done)
+        assert s.response.thinking == ""
+        assert not any(m.get("type") == "llm_thinking" for m in s.ws.sent)
+        await s.close()
+
+    run(go())
+
+
+def test_apply_config_accepts_openai_and_deepseek():
+    async def go():
+        s = make_session()
+        for llm_cfg in (
+            {"model": "gpt-5.4-mini", "reasoning": "low", "show_thinking": True},
+            {"model": "deepseek-flash", "reasoning": "high", "show_thinking": False},
+        ):
+            await s.apply_config({"llm": llm_cfg})
+            assert s.cfg["llm"] == llm_cfg
+        assert len([m for m in s.ws.sent if m.get("type") == "config_ok"]) == 2
         await s.close()
 
     run(go())

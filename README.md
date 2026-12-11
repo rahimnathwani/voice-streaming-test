@@ -1,11 +1,11 @@
 # Voice streaming test bench
 
-A local web demo of a voice conversation: streaming speech-to-text, Claude, and streaming text-to-speech. Every part can be swapped from the page, and every turn is logged so it can be analyzed later.
+A local web demo of a voice conversation: streaming speech-to-text, an LLM (Anthropic, OpenAI, or DeepSeek), and streaming text-to-speech. Every part can be swapped from the page, and every turn is logged so it can be analyzed later.
 
 Needs an Apple Silicon Mac (the local models run on MLX) and [uv](https://docs.astral.sh/uv/).
 
 ```
-cp .env.example .env               # ANTHROPIC_API_KEY, DEEPGRAM_API_KEY (Deepgram only for its engines)
+cp .env.example .env               # ANTHROPIC_API_KEY / OPENAI_API_KEY / DEEPSEEK_API_KEY / DEEPGRAM_API_KEY
 uv run python -m app.server        # http://localhost:8770
 ```
 
@@ -23,7 +23,7 @@ graph TB
         VAD[Silero VAD on CPU]
         ST[Smart Turn end of turn on CPU]
         STT[STT engine]
-        LLM[Claude streaming]
+        LLM[LLM streaming]
         SEG[Segmenter clauses and sentences]
         TTS[TTS engine]
     end
@@ -44,8 +44,8 @@ graph TB
 | `app/micframes.py`, `app/metrics.py`, `app/sysmon.py` | mic packets to VAD frames, per-turn latency metrics, memory and load sampling |
 | `app/turn.py` | Silero VAD and Smart Turn through onnxruntime, and the turn-taking parameters |
 | `app/stt.py`, `app/tts.py` | engines behind small `STTEngine`/`TTSEngine` protocols, Deepgram or local MLX |
-| `app/llm.py` | request shape per model and reasoning level, streaming with timing marks |
-| `app/segmenter.py` | cuts Claude's stream into speakable pieces: the first one early, then whole sentences |
+| `app/llm.py` | Anthropic Messages + OpenAI/DeepSeek Responses streaming with timing marks |
+| `app/segmenter.py` | cuts the LLM stream into speakable pieces: the first one early, then whole sentences |
 | `app/mlxworker.py` | the single MLX thread, with queue-wait and run time for every call |
 | `app/eventlog.py` | JSONL event log and WAV recordings, written off the event loop |
 | `app/catalog.py` | every model, engine, voice and option the UI offers |
@@ -55,7 +55,9 @@ graph TB
 
 | Part | Options | Streaming method (shown in the UI) |
 |---|---|---|
-| **LLM** | Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 | token streaming. The reasoning list is filtered per model, and switching models clears it |
+| **LLM (Anthropic Messages API)** | Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 | token streaming. The reasoning list is filtered per model, and switching models clears it |
+| **LLM (OpenAI Responses API)** | OpenAI GPT-5.4, GPT-5.4 mini, GPT-5.4 nano | SSE streaming (`/responses`, `store=false`, `reasoning.effort` from `none` to `xhigh`) |
+| **LLM (DeepSeek Responses API)** | DeepSeek Flash (V4.1), DeepSeek V4 Pro | SSE streaming (`/responses`, `store=false`, `reasoning.effort` `none`/`low`/`high`/`max`) |
 | **STT: Deepgram Nova-3** | cloud | native: WebSocket, interim and final results |
 | **STT: Nemotron 3.5 streaming 0.6B** | local MLX | native: cache-aware RNNT, incremental every 80 ms; lookahead 80, 320, 560 or 1120 ms |
 | **STT: Parakeet TDT v3, Cohere Transcribe 2 Nano/Full, Qwen3-ASR 0.6B/1.7B, Whisper turbo** | local MLX | pseudo: re-transcribe the growing utterance every N ms |

@@ -48,14 +48,18 @@ class VoiceSpec:
 class LLMModel:
     id: str
     label: str
+    provider: str
+    api: str
     reasoning: tuple[str, ...]
-    off_thinking: dict | None
-    fallbacks: bool
+    off_thinking: dict | None = None
+    fallbacks: bool = False
 
     def to_public(self) -> dict:
         return {
             "id": self.id,
             "label": self.label,
+            "provider": self.provider,
+            "api": self.api,
             "reasoning": [{"id": r, "label": REASONING_LABELS[r]} for r in self.reasoning],
         }
 
@@ -119,6 +123,8 @@ LLM_MODELS: tuple[LLMModel, ...] = (
     LLMModel(
         id="claude-opus-5-5",
         label="Claude Opus 5.5",
+        provider="anthropic",
+        api="anthropic",
         reasoning=EFFORTS,
         off_thinking=None,
         fallbacks=True,
@@ -126,6 +132,8 @@ LLM_MODELS: tuple[LLMModel, ...] = (
     LLMModel(
         id="claude-sonnet-5-5",
         label="Claude Sonnet 5.5",
+        provider="anthropic",
+        api="anthropic",
         reasoning=("off", *EFFORTS),
         off_thinking={"type": "between_tools"},
         fallbacks=True,
@@ -133,9 +141,46 @@ LLM_MODELS: tuple[LLMModel, ...] = (
     LLMModel(
         id="claude-haiku-5-5",
         label="Claude Haiku 5.5",
+        provider="anthropic",
+        api="anthropic",
         reasoning=("off", *EFFORTS),
         off_thinking={"type": "disabled"},
         fallbacks=False,  # no server-side refusal fallback for Haiku
+    ),
+    LLMModel(
+        id="gpt-5.4",
+        label="OpenAI GPT-5.4",
+        provider="openai",
+        api="responses",
+        reasoning=("off", "low", "medium", "high", "xhigh"),
+    ),
+    LLMModel(
+        id="gpt-5.4-mini",
+        label="OpenAI GPT-5.4 mini",
+        provider="openai",
+        api="responses",
+        reasoning=("off", "low", "medium", "high", "xhigh"),
+    ),
+    LLMModel(
+        id="gpt-5.4-nano",
+        label="OpenAI GPT-5.4 nano",
+        provider="openai",
+        api="responses",
+        reasoning=("off", "low", "medium", "high", "xhigh"),
+    ),
+    LLMModel(
+        id="deepseek-flash",
+        label="DeepSeek Flash (V4.1)",
+        provider="deepseek",
+        api="responses",
+        reasoning=("off", "low", "high", "max"),
+    ),
+    LLMModel(
+        id="deepseek-v4-pro",
+        label="DeepSeek V4 Pro",
+        provider="deepseek",
+        api="responses",
+        reasoning=("off", "low", "high", "max"),
     ),
 )
 LLM_BY_ID: dict[str, LLMModel] = {m.id: m for m in LLM_MODELS}

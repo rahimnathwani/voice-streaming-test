@@ -23,7 +23,15 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _keys() -> dict[str, str]:
-    return {"DEEPGRAM_API_KEY": os.environ.get("DEEPGRAM_API_KEY", "")}
+    keys = (
+        "DEEPGRAM_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_BASE_URL",
+        "DEEPSEEK_BASE_URL",
+    )
+    return {k: os.environ.get(k, "") for k in keys}
 
 
 @asynccontextmanager

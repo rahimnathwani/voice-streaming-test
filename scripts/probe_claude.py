@@ -73,7 +73,7 @@ def combos(model: LLMModel) -> list[tuple[str, dict, str | None]]:
 async def main():
     client = anthropic.AsyncAnthropic()
     try:
-        for model in LLM_MODELS:
+        for model in [m for m in LLM_MODELS if m.provider == "anthropic"]:
             cs = combos(model)
             results = await asyncio.gather(*(probe(client, model.id, th, ef, model.fallbacks) for _, th, ef in cs))
             for (name, _, _), r in zip(cs, results, strict=True):

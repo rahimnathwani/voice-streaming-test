@@ -22,7 +22,7 @@
   <main>
     <aside id="settings">
       <section>
-        <h2>Claude</h2>
+        <h2>LLM</h2>
         <label>Model
           <select id="llm-model"><option value="">Choose a model…</option></select>
         </label>
@@ -30,7 +30,7 @@
           <select id="llm-reasoning" disabled><option value="">Choose reasoning…</option></select>
         </label>
         <label class="check"><input type="checkbox" id="llm-thinking" /> Show thinking summary</label>
-        <p class="note" id="thinking-note">Measured: adds ~0.7 s to first word on Opus 5.5; ~0 on Sonnet 5.5; ~0.2 s on Haiku 5.5.</p>
+        <p class="note" id="thinking-note">Shows reasoning/thinking summaries when supported by the provider. Measured on Claude: +0.7 s to first word on Opus 5.5, ~0 on Sonnet 5.5, +0.2 s on Haiku 5.5.</p>
       </section>
 
       <section>
