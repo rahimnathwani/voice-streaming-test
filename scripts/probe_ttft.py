@@ -1,6 +1,6 @@
 """A/B test of Claude time-to-first-token: prompt caching on/off x server-side fallback on/off.
 
-Replays one real request from a session log (default: the largest llm_request in the newest session
+Replays one real request from a session log (default: the largest Claude request in the newest session
 that has one), with reasoning as recorded. Arms are interleaved round-robin in shuffled order, one
 call at a time (the key allows few concurrent connections). Every call is written to
 $VST_PROBE_DIR/ttft_<stamp>.jsonl (default logs/probe).
@@ -42,13 +42,15 @@ def find_request(session: str | None, turn: int | None) -> dict:
     for f in files:
         with open(f) as fh:
             reqs = [json.loads(line) for line in fh if '"ev": "llm_request"' in line]
+        # Responses requests use "input" and cannot be replayed as Anthropic Messages.
+        reqs = [r for r in reqs if "messages" in r["params"]]
         if turn is not None:
             reqs = [r for r in reqs if r["turn"] == turn]
         if reqs:
             r = max(reqs, key=lambda r: len(json.dumps(r["params"]["messages"])))
             print(f"replaying {f.name} turn {r['turn']}: {len(r['params']['messages'])} messages")
             return r["params"]
-    raise SystemExit("no llm_request found")
+    raise SystemExit("no Anthropic Messages request found")
 
 
 def arm_params(base: dict, model: str, cache: bool) -> dict:

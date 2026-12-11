@@ -1,5 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
+# dependencies = ["python-dotenv"]
 # ///
 """Analyze session logs.
 
@@ -17,12 +18,18 @@ import statistics
 from collections import defaultdict
 from pathlib import Path
 
-LOG_DIR = Path(os.environ.get("VST_LOG_DIR", Path(__file__).resolve().parent.parent / "logs" / "sessions"))
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+LOG_DIR = Path(os.environ.get("VST_LOG_DIR", ROOT / "logs" / "sessions"))
 METRICS = [
     "endpoint_ms",
     "stt_finalize_ms",
+    "request_wait_ms",
     "llm_ttft_ms",
     "llm_first_thinking_ms",
+    "first_segment_ms",
     "tts_first_audio_ms",
     "playback_start_lag_ms",
     "voice_to_voice_ms",

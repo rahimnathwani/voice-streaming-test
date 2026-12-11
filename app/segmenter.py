@@ -1,4 +1,4 @@
-"""Split Claude's streamed text into speakable segments for TTS.
+"""Split streamed LLM text into speakable segments for TTS.
 
 First segment is cut early (at a clause break once it has a few words) to minimize time to
 first audio; later segments are cut at sentence ends, since audio for them is queued behind
@@ -64,6 +64,8 @@ def clean_for_speech(text: str) -> str:
 
 class Segmenter:
     def __init__(self, first_min_chars: int = 24, max_chars: int = 240):
+        if max_chars < 1:
+            raise ValueError("max_chars must be positive")
         self.buf = ""
         self.count = 0
         self.first_min_chars = first_min_chars
@@ -83,33 +85,32 @@ class Segmenter:
                 self.count += 1
         return out
 
-    def _split_long(self, b: str) -> int | None:
+    def _split_long(self, b: str) -> int:
         end = _last(m.end() for m in _CLAUSE.finditer(b, 0, self.max_chars))
         if end is None:
             sp = b.rfind(" ", 0, self.max_chars)
-            end = sp + 1 if sp > 0 else None
+            end = sp + 1 if sp > 0 else self.max_chars
         return end
 
     def _cut(self) -> str | None:
         """Remove and return the next segment from the buffer, or None if it isn't complete yet."""
         b = self.buf.lstrip("\n")
         self.buf = b
-        if "\n" in b:  # a paragraph break always ends a segment
-            end = b.index("\n")
+        # Bound both the search and the resulting segment. A single provider
+        # delta can contain a paragraph or a long token with no spaces.
+        window = b[: self.max_chars]
+        if "\n" in window:
+            end = window.index("\n")
         elif self.count == 0:
-            # first segment: the earlier of a sentence end and a clause break after a few words
-            clause = next((m.end() for m in _CLAUSE.finditer(b) if m.end() >= self.first_min_chars), None)
-            sentence = next((m.end() for m in _sentence_ends(b)), None)
+            clause = next((m.end() for m in _CLAUSE.finditer(window) if m.end() >= self.first_min_chars), None)
+            sentence = next((m.end() for m in _sentence_ends(window)), None)
             end = min((e for e in (clause, sentence) if e is not None), default=None)
-            if end is None and len(b) > self.max_chars:
-                end = self._split_long(b)
         else:
-            # later segments queue behind audio already playing: take every complete sentence
-            end = _last(m.end() for m in _sentence_ends(b))
-            if end is None and len(b) > self.max_chars:
-                end = self._split_long(b)
+            end = _last(m.end() for m in _sentence_ends(window))
         if end is None:
-            return None
+            if len(b) <= self.max_chars:
+                return None
+            end = self._split_long(window)
         self.buf = b[end:]
         return b[:end]
 

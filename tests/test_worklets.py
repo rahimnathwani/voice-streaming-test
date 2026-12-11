@@ -106,3 +106,11 @@ def test_audio_worklets_in_node():
     res = subprocess.run([NODE, "-e", HARNESS, str(WORKLETS)], capture_output=True, text=True, check=False)
     assert res.returncode == 0, res.stderr
     assert json.loads(res.stdout) == {"ok": True}
+
+
+@pytest.mark.skipif(NODE is None, reason="node not available")
+def test_browser_setup_and_mic_lifecycle():
+    from app.catalog import public_catalog
+
+    script = Path(__file__).with_name("client.mjs")
+    subprocess.run([NODE, script], input=json.dumps(public_catalog()), text=True, check=True, timeout=10)

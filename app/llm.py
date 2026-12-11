@@ -243,7 +243,7 @@ class LLMClient:
         url = f"{base_url}/responses"
         client = self._get_http(spec.provider)
         block_types: list[str] = []
-        final_response: dict = {}
+        final_response = None
         refusal = False
 
         marks["request"] = time.perf_counter()
@@ -284,6 +284,7 @@ class LLMClient:
                     refusal = True
                 elif typ in ("response.completed", "response.incomplete"):
                     final_response = ev.get("response") or {}
+                    break
                 elif typ == "response.failed":
                     err = (ev.get("response") or {}).get("error") or ev
                     raise RuntimeError(f"{spec.provider} response failed: {_error_detail(err)}")
@@ -291,6 +292,8 @@ class LLMClient:
                     raise RuntimeError(f"{spec.provider} stream error: {_error_detail(ev)}")
 
         marks["done"] = time.perf_counter()
+        if final_response is None:
+            raise RuntimeError(f"{spec.provider} stream ended before a terminal response event")
         status = final_response.get("status")
         if refusal:
             stop_reason = "refusal"

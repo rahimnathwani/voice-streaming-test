@@ -1,6 +1,6 @@
 """Headless end-to-end test against a running server: acts like the browser. Streams a WAV as
 live mic audio (real-time paced), simulates the playback worklet's events, and prints each
-turn's metrics. Calls Claude for real, so each run costs a few cents.
+turn's metrics. Calls the selected LLM and any cloud speech engines using the server’s keys.
 
 Usage:
   uv run python scripts/probe_local.py tts      # once: synthesizes the test utterance
@@ -16,26 +16,52 @@ import os
 import struct
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import soundfile as sf
+from dotenv import load_dotenv
 from websockets.asyncio.client import connect
 
-from app.catalog import STT_ENGINES, TTS_ENGINES
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
+from app.audio import MIC_SR, OUT_SR, to_pcm16  # noqa: E402
+from app.catalog import STT_ENGINES, TTS_ENGINES  # noqa: E402
+
+load_dotenv(ROOT / ".env")
 URL = f"ws://127.0.0.1:{os.environ.get('PORT', '8770')}/ws"
-PROBE_DIR = Path(os.environ.get("VST_PROBE_DIR", Path(__file__).resolve().parent.parent / "logs" / "probe"))
+PROBE_DIR = Path(os.environ.get("VST_PROBE_DIR", ROOT / "logs" / "probe"))
 WAV = PROBE_DIR / "utterance_16k.wav"
+
+
+@dataclass
+class Playback:
+    """Only queued samples count as heard. A gap delays the end of playback."""
+
+    samples: int = 0
+    ends_at: float = 0
+    stopped: bool = False
+
+    def enqueue(self, count: int, now: float) -> float:
+        gap = max(0.0, now - self.ends_at) if self.samples else 0.0
+        self.ends_at = max(now, self.ends_at) + count / OUT_SR
+        self.samples += count
+        return gap
+
+    def played(self, now: float) -> int:
+        remaining = round(max(0.0, self.ends_at - now) * OUT_SR)
+        return max(0, self.samples - remaining)
 
 
 async def run(
     wav: Path, stt: str, tts: str, model: str, reasoning: str, barge_in: bool = False, voice: str | None = None
 ):
     utt, sr = sf.read(wav, dtype="float32")
-    if sr != 16000:
+    if not len(utt) or utt.ndim != 1:
+        raise SystemExit(f"{wav}: expected nonempty mono audio")
+    if sr != MIC_SR:
         raise SystemExit(f"{wav}: expected 16 kHz, got {sr}")
     results = {"metrics": [], "errors": [], "finals": [], "final_turns": [], "texts": {}}
     async with connect(URL, max_size=None) as ws:
@@ -47,33 +73,45 @@ async def run(
             "system_prompt": "",
         }
         await ws.send(json.dumps({"type": "config", "config": cfg}))
-        ready = set()
-        play = {}  # turn -> {"samples": n, "end": bool, "t_first": perf}
-        done_turns = asyncio.Queue()
-        drains: set[asyncio.Task] = set()  # keep references so pending drains aren't garbage-collected
+        ready = asyncio.Event()
+        listening = asyncio.Event()
+        idle = asyncio.Event()
+        play: dict[int, Playback] = {}
+        drains: set[asyncio.Task] = set()
+
+        async def event(name, turn, **fields):
+            await ws.send(json.dumps({"type": "client_event", "event": name, "turn": turn, **fields}))
+
+        async def drain(turn, p):
+            await asyncio.sleep(max(0.0, p.ends_at - time.perf_counter()))
+            if not p.stopped:
+                await event("playback_drained", turn, played_samples=p.samples)
 
         async def reader():
             async for raw in ws:
                 if isinstance(raw, bytes):
-                    _kind, turn = struct.unpack("<BI", raw[:5])
-                    n = (len(raw) - 5) // 2
-                    p = play.setdefault(turn, {"samples": 0, "end": False, "t_first": None, "stopped": False})
-                    if p["stopped"]:
+                    _, turn = struct.unpack_from("<BI", raw)
+                    p = play.setdefault(turn, Playback())
+                    if p.stopped:
                         continue
-                    if p["t_first"] is None:
-                        p["t_first"] = time.perf_counter()
-                        await ws.send(json.dumps({"type": "client_event", "event": "playback_started", "turn": turn}))
-                    p["samples"] += n
+                    before = p.samples
+                    gap = p.enqueue((len(raw) - 5) // 2, time.perf_counter())
+                    if not before:
+                        await event("playback_started", turn)
+                    elif gap:
+                        await event("underrun", turn, at_samples=before, gap_ms=round(gap * 1000))
                     continue
                 m = json.loads(raw)
                 t = m["type"]
                 if t == "model_status":
                     print(f"  model {m['kind']}: {m['status']} {m.get('ms', '')} {m.get('message', '')}")
-                    if m["status"] == "ready":
-                        ready.add(m["kind"])
-                    if m["status"] == "error":
-                        results["errors"].append(m)
-                        ready.add(m["kind"])
+                elif t == "config_ok":
+                    ready.set()
+                elif t == "state":
+                    if m["state"] == "listening":
+                        listening.set()
+                    elif m["state"] == "idle":
+                        idle.set()
                 elif t == "stt_final":
                     print(f"  [turn {m['turn']}] STT final ({m['finalize_ms']} ms): {m['text']!r}")
                     results["finals"].append(m["text"])
@@ -81,104 +119,103 @@ async def run(
                         results["final_turns"].append(m["turn"])
                 elif t == "llm_text":
                     results["texts"][m["turn"]] = results["texts"].get(m["turn"], "") + m["delta"]
-                elif t == "tts_end":
-                    p = play.setdefault(m["turn"], {"samples": 0, "end": False, "t_first": None, "stopped": False})
-                    p["end"] = True
-
-                    async def drain(turn=m["turn"], p=p):
-                        # simulate real-time playback finishing
-                        dur = p["samples"] / 24000
-                        el = time.perf_counter() - (p["t_first"] or time.perf_counter())
-                        await asyncio.sleep(max(0, dur - el))
-                        if not p["stopped"]:
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "client_event",
-                                        "event": "playback_drained",
-                                        "turn": turn,
-                                        "played_samples": p["samples"],
-                                    }
-                                )
-                            )
-
-                    task = asyncio.create_task(drain())
+                elif t == "tts_end" and m["turn"] in play:
+                    task = asyncio.create_task(drain(m["turn"], play[m["turn"]]))
                     drains.add(task)
                     task.add_done_callback(drains.discard)
                 elif t == "interrupt":
-                    p = play.setdefault(m["turn"], {"samples": 0, "end": False, "t_first": None, "stopped": False})
-                    p["stopped"] = True
-                    played = int((time.perf_counter() - p["t_first"]) * 24000) if p["t_first"] else 0
-                    played = min(played, p["samples"])
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "client_event",
-                                "event": "playback_stopped",
-                                "turn": m["turn"],
-                                "played_samples": played,
-                            }
-                        )
-                    )
+                    p = play.setdefault(m["turn"], Playback())
+                    p.stopped = True
+                    await event("playback_stopped", m["turn"], played_samples=p.played(time.perf_counter()))
                 elif t == "turn_metrics":
                     print(f"  [turn {m['turn']}] {m['outcome']} metrics={m['metrics']} heard={m.get('heard_text')!r}")
                     results["metrics"].append(m)
-                    await done_turns.put(m)
                 elif t == "error":
-                    print("  ERROR", m["message"])
                     results["errors"].append(m)
+                    ready.set()
+                    listening.set()
                 elif t == "hello":
                     results["log"] = m["log"]
 
-        rt = asyncio.create_task(reader())
+        async def read_until_closed():
+            try:
+                await reader()
+            except Exception as exc:  # noqa: BLE001 - report the failed run in the matrix
+                results["errors"].append(str(exc))
+            else:
+                results["errors"].append("Server closed the connection")
+            ready.set()
+            listening.set()
+            idle.set()
+
+        rt = asyncio.create_task(read_until_closed())
         try:
-            t0 = time.perf_counter()
-            while len(ready) < 2 and time.perf_counter() - t0 < 120:
-                await asyncio.sleep(0.1)
+            await asyncio.wait_for(ready.wait(), 120)
+            if results["errors"]:
+                return results
             await ws.send(json.dumps({"type": "start"}))
-            await asyncio.sleep(0.3)
+            await asyncio.wait_for(listening.wait(), 10)
+            if results["errors"]:
+                return results
 
             async def stream(audio):
                 frame = 320
                 t_start = time.perf_counter()
                 for i in range(0, len(audio), frame):
+                    if results["errors"]:
+                        return
                     chunk = audio[i : i + frame]
-                    await ws.send((np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes())
-                    target = t_start + (i + frame) / 16000
+                    await ws.send(to_pcm16(chunk))
+                    target = t_start + (i + len(chunk)) / MIC_SR
                     await asyncio.sleep(max(0, target - time.perf_counter()))
 
-            silence = np.zeros(16000, np.float32)
+            silence = np.zeros(MIC_SR, np.float32)
             await stream(np.concatenate([silence, utt]))
+            first_turn = None
             if barge_in:
                 # keep "silence" flowing until reply audio is playing, then talk over it
                 t_play = time.perf_counter()
-                while not any(p["t_first"] for p in play.values()) and time.perf_counter() - t_play < 30:
+                while not play and not results["errors"] and time.perf_counter() - t_play < 30:
                     await stream(np.zeros(1600, np.float32))
-                if any(p["t_first"] for p in play.values()):
-                    await stream(np.zeros(int(1.0 * 16000), np.float32))
-                    await stream(utt)
+                if not play:
+                    results["errors"].append("No audio to interrupt")
+                    return results
+                first_turn = max(play)
+                await stream(silence)
+                await stream(utt)
             # keep feeding silence until the reply to the last transcribed turn is finished. Counting
             # finished turns isn't enough: a fast reply can play during the utterance's pause and be
             # interrupted by its second half, which then needs its own reply.
             t_wait = time.perf_counter()
-            final_outcomes = ("completed", "interrupted", "no_audio", "drain_timeout", "tts_error", "error")
 
-            def settled() -> bool:
-                if not results["final_turns"]:
-                    return False
-                last = max(results["final_turns"])
-                return any(m["turn"] == last and m["outcome"] in final_outcomes for m in results["metrics"])
+            def last_reply():
+                last = max(results["final_turns"], default=0)
+                if not last or (first_turn is not None and last <= first_turn):
+                    return None
+                return next((m for m in results["metrics"] if m["turn"] == last and m.get("config")), None)
 
-            while not settled() and time.perf_counter() - t_wait < 60:
-                await stream(np.zeros(3200, np.float32))
+            while not last_reply() and not results["errors"] and time.perf_counter() - t_wait < 60:
+                await stream(silence[:3200])
+            if results["errors"]:
+                return results
+            reply = last_reply()
             await ws.send(json.dumps({"type": "stop"}))
-            await asyncio.sleep(0.3)
+            await asyncio.wait_for(idle.wait(), 5)
+            if reply is None:
+                results["errors"].append("Timed out waiting for a transcribed turn and its reply")
+            elif reply["outcome"] != "completed" or reply["metrics"].get("voice_to_voice_ms") is None:
+                results["errors"].append("No completed playback for the last turn")
+            if barge_in and not any(
+                m["turn"] == first_turn and m["outcome"] == "interrupted" for m in results["metrics"]
+            ):
+                results["errors"].append("No interruption observed")
+        except TimeoutError:
+            results["errors"].append("Timed out waiting for server acknowledgement")
         finally:
-            for task in list(drains):
-                task.cancel()
-            await asyncio.gather(*drains, return_exceptions=True)
             rt.cancel()
-            await asyncio.gather(rt, return_exceptions=True)
+            for task in drains:
+                task.cancel()
+            await asyncio.gather(rt, *drains, return_exceptions=True)
     return results
 
 
@@ -204,6 +241,8 @@ async def main():
         r = await run(a.wav, stt, tts, a.model, a.reasoning, a.barge_in)
         if r["errors"]:
             any_errors = True
+            for error in r["errors"]:
+                print("  ERROR", error)
         for m in r["metrics"]:
             summary.append(
                 (

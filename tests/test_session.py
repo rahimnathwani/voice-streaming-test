@@ -334,6 +334,9 @@ class ScriptedSTT:
         self.texts = list(texts)
         self.turns: list[FakeSTTTurn] = []
 
+    async def close(self):
+        pass
+
     def start_turn(self, on_partial):
         t = FakeSTTTurn(self.texts.pop(0))
         self.turns.append(t)
@@ -397,8 +400,7 @@ def test_batched_frames_do_not_double_feed_stt():
         s.stt = ScriptedSTT(["hi"])
         # Push 6 frames (192 ms, crossing min_speech_ms=128 ms on frame 4) in one batch
         pcm = np.concatenate([np.full(FRAME, float(i + 1), np.float32) for i in range(6)])
-        s.mic.arrived(6 * FRAME)
-        frames = s.mic.push(0, pcm)
+        frames = s.mic.frames(0, pcm, time.perf_counter())
         for f in frames:
             await s._on_frame(f, 0.9)
         assert s.user_turn is not None
@@ -422,8 +424,9 @@ def test_stop_then_start_resets_micframes_and_overlap(monkeypatch):
 
     async def go():
         s = make_session()
+        s.stt = ScriptedSTT([])
         s.prev_turn_last_voiced = 5000
-        s.mic.push(0, np.zeros(FRAME, np.float32))
+        list(s.mic.frames(0, np.zeros(FRAME, np.float32), 0))
         await s.stop()
         monkeypatch.setattr("app.session.SileroOnnx", FakeVad)
         await s.start()
@@ -542,12 +545,14 @@ def test_show_thinking_false_suppresses_thinking_events():
 def test_apply_config_accepts_openai_and_deepseek():
     async def go():
         s = make_session()
+        s.keys = {"OPENAI_API_KEY": "test", "DEEPSEEK_API_KEY": "test", "DEEPGRAM_API_KEY": "test"}
+        s.stt = ScriptedSTT([])
         for llm_cfg in (
             {"model": "gpt-5.4-mini", "reasoning": "low", "show_thinking": True},
             {"model": "deepseek-flash", "reasoning": "high", "show_thinking": False},
         ):
             await s.apply_config({"llm": llm_cfg})
-            assert s.cfg["llm"] == llm_cfg
+            assert s.cfg == {**CFG, "llm": llm_cfg}
         assert len([m for m in s.ws.sent if m.get("type") == "config_ok"]) == 2
         await s.close()
 
@@ -559,6 +564,113 @@ def test_on_mic_ignores_odd_byte_frames():
         s = make_session()
         s.on_mic(b"\x00\x01\x02")
         assert s.log.mic_samples == 0 and s.audio_q.empty()
+        await s.close()
+
+    run(go())
+
+
+def test_partial_llm_failure_keeps_only_spoken_segments_and_is_not_completed():
+    class PartialLLM(FakeLLM):
+        async def stream(self, params, on_thinking, on_text, marks):
+            marks["request"] = time.perf_counter()
+            await on_text("This was spoken. This is still buffered")
+            raise RuntimeError("truncated stream")
+
+    async def go():
+        s = make_session()
+        s.llm = PartialLLM("")
+        await s._finish_user_turn(user_turn(s, 1, "hi"), "smart_turn", time.perf_counter())
+        await s.response.task
+        await s.on_client_event({"event": "playback_started", "turn": 1})
+        await s.on_client_event({"event": "playback_drained", "turn": 1, "played_samples": SEG_SAMPLES})
+        assert s.messages[-1]["content"] == "This was spoken.…"
+        metrics = next(m for m in s.ws.sent if m["type"] == "turn_metrics")
+        assert metrics["outcome"] == "llm_error"
+        await s.close()
+
+    run(go())
+
+
+def test_reset_discards_pre_roll_and_pending_mic_packets(monkeypatch):
+    class Speech:
+        def prob(self, samples):
+            return 1.0
+
+    monkeypatch.setattr("app.session.SileroOnnx", Speech)
+
+    async def go():
+        s = make_session()
+        s.stt = ScriptedSTT(["hello"])
+        s.vad = Speech()
+        list(s.mic.frames(0, np.ones(512, np.float32), 0))
+        s.on_mic(bytes(4096))
+        await s.reset_conversation()
+        assert not s.mic.history and s.audio_q.empty()
+        s.on_mic(bytes(4096))
+        await wait_for(lambda: s.user_turn is not None)
+        assert len(s.user_turn.audio) == 4
+        await s.stop()
+        recorded = s.log.mic_samples
+        s.on_mic(bytes(4096))
+        assert s.log.mic_samples == recorded
+        await s.close()
+
+    run(go())
+
+
+def test_failed_load_releases_engine_and_retry_acknowledges_only_after_ready(monkeypatch):
+    class Engine:
+        closed = False
+
+        async def load(self):
+            if self is failed:
+                raise OSError("unavailable")
+
+        async def close(self):
+            self.closed = True
+
+    failed = Engine()
+    engines = iter([failed, Engine()])
+    monkeypatch.setattr("app.session.make_stt", lambda *args: next(engines))
+    monkeypatch.setattr("app.session.make_tts", lambda *args: Engine())
+    monkeypatch.setattr("app.session.gcmon.freeze", lambda *args: None)
+
+    async def go():
+        s = Session(FakeWS(), {"ANTHROPIC_API_KEY": "test", "DEEPGRAM_API_KEY": "test"})
+        await s.apply_config(CFG, 1)
+        assert failed.closed and s.stt is None
+        assert s.ws.sent[-1]["type"] == "error" and s.ws.sent[-1]["revision"] == 1
+        assert all(m["type"] != "config_ok" for m in s.ws.sent)
+        await s.apply_config(CFG, 2)
+        assert s.ws.sent[-2]["status"] == "ready"
+        assert s.ws.sent[-1] == {"type": "config_ok", "revision": 2}
+        await s.close()
+
+    run(go())
+
+
+def test_audio_failure_stops_monitor_and_can_restart(monkeypatch):
+    class BrokenVad:
+        def prob(self, samples):
+            raise RuntimeError("broken VAD")
+
+    async def loaded(log):
+        pass
+
+    monkeypatch.setattr("app.session.load_shared_models", loaded)
+    monkeypatch.setattr("app.session.SileroOnnx", BrokenVad)
+
+    async def go():
+        s = make_session()
+        s.running = False
+        s.stt = ScriptedSTT([])
+        await s.start()
+        monitor = s.sysmon_task
+        s.on_mic(bytes(1024))
+        await wait_for(lambda: s.state == "idle")
+        assert not s.running and monitor.done() and s.audio_task is None
+        await s.start()
+        assert s.state == "listening"
         await s.close()
 
     run(go())

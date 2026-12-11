@@ -64,3 +64,10 @@ def test_strict_mode_uses_barge_in_threshold():
     assert not t.in_speech
     t.push(0.7, strict=False)
     assert t.in_speech
+
+
+def test_low_threshold_still_releases_speech():
+    t = VadTracker(TurnParams(vad_threshold=0.1))
+    for prob in (0.3, 0.01, 0.01):
+        t.push(prob, strict=False)
+    assert not t.in_speech

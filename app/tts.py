@@ -1,6 +1,6 @@
 """Text-to-speech engines behind one streaming interface.
 
-A TTSStream lives for one assistant response: the session pushes text segments as Claude
+A TTSStream lives for one assistant response: the session pushes text segments as the LLM
 produces them, and reads (segment_index, float32 audio @ 24 kHz) chunks back as they are made.
 """
 

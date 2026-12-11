@@ -53,3 +53,15 @@ def test_analyze_modes_and_missing_session(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["analyze.py", "--session", "does-not-exist"])
     with pytest.raises(SystemExit, match="session not found"):
         analyze.main()
+
+
+def test_claude_probe_skips_responses_requests(tmp_path, monkeypatch):
+    from scripts import probe_ttft
+
+    monkeypatch.setattr(probe_ttft, "LOG_DIR", tmp_path)
+    messages = {"messages": [{"role": "user", "content": "say hello"}]}
+    write_session(tmp_path / "older.jsonl", [{"ev": "llm_request", "turn": 1, "params": messages}])
+    write_session(tmp_path / "recent.jsonl", [{"ev": "llm_request", "turn": 2, "params": {"input": []}}])
+    assert probe_ttft.find_request(None, None) == messages
+    with pytest.raises(SystemExit, match="Anthropic"):
+        probe_ttft.find_request("recent", None)

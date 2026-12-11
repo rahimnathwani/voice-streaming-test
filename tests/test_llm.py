@@ -262,3 +262,25 @@ def test_responses_errors_missing_key_http_status_and_sse_failed(monkeypatch):
             await client.close()
 
     asyncio.run(go())
+
+
+def test_responses_clean_eof_without_terminal_event_is_a_failure():
+    def handler(request):
+        body = _sse([("response.output_text.delta", {"delta": "Half an answer"})])
+        return httpx.Response(200, content=body)
+
+    async def go():
+        client = LLMClient({"OPENAI_API_KEY": "unused"}, http_transport=httpx.MockTransport(handler))
+        text = []
+
+        async def collect(delta):
+            text.append(delta)
+
+        try:
+            with pytest.raises(RuntimeError, match="terminal response"):
+                await client.stream(build_params("gpt-5.4", "off", False, "", MSGS), collect, collect, {})
+            assert text == ["Half an answer"]
+        finally:
+            await client.close()
+
+    asyncio.run(go())

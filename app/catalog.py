@@ -1,4 +1,4 @@
-"""Everything the UI can choose from: Claude models + reasoning, STT engines, TTS engines, voices.
+"""Everything the UI can choose from: LLM models + reasoning, STT engines, TTS engines, voices.
 
 `method` strings are shown verbatim in the UI so the streaming technique is always visible.
 """
@@ -6,7 +6,7 @@
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
 
-from .turn import TurnParams
+from .turn import TURN_BOUNDS, TurnParams
 
 # ---------------------------------------------------------------- Claude
 # Reasoning options per model, verified against the live API (scripts/probe_claude.py):
@@ -374,4 +374,50 @@ def public_catalog() -> dict:
         "tts": [e.to_public() for e in TTS_ENGINES],
         "turn_taking": TURN_TAKING,
         "turn_defaults": TURN_DEFAULTS,
+        "turn_bounds": {k: list(bounds) for k, bounds in TURN_BOUNDS.items()},
     }
+
+
+def validate_config(cfg: dict, keys: dict[str, str]) -> TurnParams:
+    """Validate the entire selection before changing any live engine."""
+    for key in ("llm", "stt", "tts", "turn"):
+        if not isinstance(cfg.get(key, {}), dict):
+            raise ValueError(f"Expected an object for {key}.")
+    if not isinstance(cfg.get("system_prompt", ""), str):
+        raise ValueError("Expected text for system_prompt.")
+    llm = cfg.get("llm", {})
+    model = llm.get("model")
+    if not isinstance(model, str) or model not in LLM_BY_ID:
+        raise ValueError("Choose an LLM model.")
+    if llm.get("reasoning") not in LLM_BY_ID[model].reasoning:
+        raise ValueError(f"Choose a reasoning level valid for {model}.")
+    if not isinstance(llm.get("show_thinking", False), bool):
+        raise ValueError("Expected a boolean for show_thinking.")
+
+    required = [f"{LLM_BY_ID[model].provider.upper()}_API_KEY"]
+    for kind, engines in (("stt", STT_BY_ID), ("tts", TTS_BY_ID)):
+        if kind not in cfg:
+            continue
+        selection = cfg[kind]
+        engine = selection.get("id")
+        if not isinstance(engine, str) or engine not in engines:
+            raise ValueError(f"Unknown {kind.upper()} engine: {engine!r}.")
+        spec = engines[engine]
+        if spec.kind == "deepgram" and "DEEPGRAM_API_KEY" not in required:
+            required.append("DEEPGRAM_API_KEY")
+        options = selection.get("options", {})
+        if not isinstance(options, dict):
+            raise ValueError(f"Expected an object for {kind} options.")
+        for name, value in options.items():
+            option = spec.options.get(name)
+            if option is None or isinstance(value, bool) or value not in option.values:
+                raise ValueError(f"Invalid {name} for {engine}: {value!r}.")
+        if isinstance(spec, TTSEngineSpec):
+            voice = selection.get("voice")
+            if voice is not None and (not isinstance(voice, str) or voice not in spec.voice_ids):
+                raise ValueError(f"Unknown voice {voice!r} for {engine}.")
+    params = TurnParams.from_dict(cfg.get("turn"))
+    missing = [name for name in required if not keys.get(name)]
+    if missing:
+        raise ValueError(f"Set {' and '.join(missing)} in .env and restart the server.")
+    return params

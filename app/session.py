@@ -1,4 +1,4 @@
-"""One browser connection = one Session: mic in -> turn-taking -> STT -> Claude -> TTS -> speaker.
+"""One browser connection = one Session: mic in -> turn-taking -> STT -> LLM -> TTS -> speaker.
 
 Conversation rules:
   * A user turn opens when VAD sees >= min_speech_ms of speech; STT gets pre-roll audio too.
@@ -31,7 +31,7 @@ from .segmenter import Segmenter
 from .stt import STTEngine, STTTurn, make_stt
 from .transcript import heard_text, join_transcripts
 from .tts import TTSEngine, TTSStream, make_tts
-from .turn import FRAME_MS, SileroOnnx, TurnParams, VadTracker, get_smart_turn, load_shared_models
+from .turn import FRAME_MS, SMART_WINDOW_S, SileroOnnx, TurnParams, VadTracker, get_smart_turn, load_shared_models
 
 AUDIO_KIND_TTS = 1  # first byte of every binary frame sent to the browser
 # Talking over the last ~0.3 s of a finished reply (usually trailing silence) is not an interruption.
@@ -101,9 +101,7 @@ class Session:
         self.cfg: dict | None = None
         self.params = TurnParams()
         self.stt: STTEngine | None = None
-        self.stt_key = None
         self.tts: TTSEngine | None = None
-        self.tts_key = None
         self.llm = LLMClient(keys)
         self.messages: list[dict] = []
         self.audio_q: asyncio.Queue = asyncio.Queue()
@@ -149,99 +147,70 @@ class Session:
             await self.send({"type": "state", "state": state})
 
     # ------------------------------------------------------------------ config
-    async def apply_config(self, cfg: dict):
+    async def apply_config(self, cfg: dict, revision=None):
         async with self.config_lock:
-            self.log.log("config", config=cfg)
-            llm = cfg.get("llm") or {}
-            model = llm.get("model")
-            reasoning = llm.get("reasoning")
-            llm_spec = catalog.LLM_BY_ID.get(model)
-            if llm_spec is None:
-                return await self.send({"type": "error", "message": "Choose an LLM model."})
-            if reasoning not in llm_spec.reasoning:
-                return await self.send({"type": "error", "message": f"Choose a reasoning level valid for {model}."})
+            previous = self.cfg or {}
+            cfg = {**previous, **cfg}
             try:
-                params = TurnParams.from_dict(cfg.get("turn") or {})
+                params = catalog.validate_config(cfg, self.keys)
             except ValueError as e:
-                return await self.send({"type": "error", "message": str(e)})
+                return await self.send({"type": "error", "message": str(e), "revision": revision})
 
-            stt_cfg = cfg.get("stt") or {}
-            stt_spec = None
-            if "id" in stt_cfg:
-                stt_id = stt_cfg.get("id")
-                stt_spec = catalog.STT_BY_ID.get(stt_id)
-                if stt_spec is None:
-                    return await self.send({"type": "error", "message": f"Unknown speech-to-text engine: {stt_id!r}."})
-
-            tts_cfg = cfg.get("tts") or {}
-            tts_spec = None
-            voice = None
-            if "id" in tts_cfg:
-                tts_id = tts_cfg.get("id")
-                tts_spec = catalog.TTS_BY_ID.get(tts_id)
-                if tts_spec is None:
-                    return await self.send({"type": "error", "message": f"Unknown text-to-speech engine: {tts_id!r}."})
-                raw_voice = tts_cfg.get("voice")
-                if raw_voice:
-                    if raw_voice not in tts_spec.voice_ids:
-                        return await self.send(
-                            {"type": "error", "message": f"Unknown voice {raw_voice!r} for {tts_id}."}
-                        )
-                    voice = raw_voice
-                else:
-                    voice = tts_spec.default_voice
-
-            self.params = params
-            self.tracker.params = self.params
+            self.log.log("config", config=cfg)
+            self.params = self.tracker.params = params
             self.cfg = cfg
-            await self.send({"type": "config_ok"})
+            if "stt" in cfg and (self.stt is None or cfg["stt"] != previous.get("stt")):
+                stt = catalog.STT_BY_ID[cfg["stt"]["id"]]
+                stt_opts = cfg["stt"].get("options", {})
+                await self._swap("stt", stt.id, lambda: make_stt(stt, stt_opts, self.keys, self.log))
 
-            if stt_spec is not None:
-                key = json.dumps([stt_spec.id, stt_cfg.get("options")], sort_keys=True)
-                if key != self.stt_key:
-                    await self._swap(
-                        "stt",
-                        stt_spec.id,
-                        key,
-                        lambda: make_stt(stt_spec, stt_cfg.get("options") or {}, self.keys, self.log),
-                    )
+            if "tts" in cfg and (self.tts is None or cfg["tts"] != previous.get("tts")):
+                tts = catalog.TTS_BY_ID[cfg["tts"]["id"]]
+                voice = cfg["tts"].get("voice") or tts.default_voice
+                tts_opts = cfg["tts"].get("options", {})
+                await self._swap("tts", tts.id, lambda: make_tts(tts, voice, tts_opts, self.keys, self.log))
 
-            if tts_spec is not None:
-                key = json.dumps([tts_spec.id, voice, tts_cfg.get("options")], sort_keys=True)
-                if key != self.tts_key:
-                    opts = tts_cfg.get("options") or {}
-                    await self._swap(
-                        "tts",
-                        tts_spec.id,
-                        key,
-                        lambda: make_tts(tts_spec, voice, opts, self.keys, self.log),
-                    )
+            if any(kind in cfg and getattr(self, kind) is None for kind in ("stt", "tts")):
+                return await self.send(
+                    {
+                        "type": "error",
+                        "message": "Engine load failed. Check the engine status and retry.",
+                        "revision": revision,
+                    }
+                )
+            await self.send({"type": "config_ok", "revision": revision})
 
-    async def _swap(self, kind: str, engine_id: str, key: str, make):
+    async def _swap(self, kind: str, engine_id: str, make):
         """Replace the STT or TTS engine. The old one is closed first, so a failed load leaves none."""
         status = {"type": "model_status", "kind": kind, "id": engine_id}
-        await self.send({**status, "status": "loading"})
         t0 = time.perf_counter()
         old = getattr(self, kind)
         setattr(self, kind, None)
-        setattr(self, f"{kind}_key", None)
+        await self.send({**status, "status": "loading"})
         if old:
-            await old.close()
+            await self._close_engine(old)
+        eng = None
         try:
             eng = make()
             await eng.load()
-        except Exception as e:  # noqa: BLE001
+        except (Exception, asyncio.CancelledError) as e:
+            if eng is not None:
+                await self._close_engine(eng)
+            if isinstance(e, asyncio.CancelledError):
+                raise
             self.log.error("model_load_error", e, kind=kind, engine=engine_id)
             await self.send({**status, "status": "error", "message": repr(e)})
             return
         setattr(self, kind, eng)
-        setattr(self, f"{kind}_key", key)
         gcmon.freeze(self.log, f"{kind} {engine_id}")
         await self.send({**status, "status": "ready", "ms": round((time.perf_counter() - t0) * 1000)})
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self):
-        async with self.lifecycle_lock:
+        async with self.lifecycle_lock, self.config_lock:
+            if self.stt is None or self.tts is None:
+                await self.send({"type": "error", "message": "Configure both speech engines before starting."})
+                return await self.send({"type": "state", "state": "idle"})
             await self._start()
 
     async def stop(self):
@@ -254,9 +223,6 @@ class Session:
         await load_shared_models(self.log)
         self.vad = SileroOnnx()
         self.tracker = VadTracker(self.params)
-        self.mic.reset()
-        self.prev_turn_last_voiced = -1
-        self.audio_q = asyncio.Queue()  # drop audio that arrived while stopped
         self.running = True
         self.audio_task = asyncio.create_task(self._audio_loop())
         self.sysmon_task = asyncio.create_task(sysmon.watch(self.log))
@@ -265,93 +231,93 @@ class Session:
 
     async def _stop(self):
         was_running, self.running = self.running, False
-        for t in (self.audio_task, self.sysmon_task):
-            if t:
-                t.cancel()
-                await asyncio.gather(t, return_exceptions=True)
-        for t in list(self.finishing):  # a turn still being transcribed must not start a reply
-            t.cancel()
-        await asyncio.gather(*self.finishing, return_exceptions=True)
-        self._last_finish = None
-        if self.cleanup is not None:  # an interrupted reply's heard text still goes into history
-            await asyncio.gather(self.cleanup, return_exceptions=True)
-        await self._cancel_response("stopped")
-        if self.user_turn:
-            await self.user_turn.stt.cancel()
-            self.user_turn = None
+        if self.sysmon_task:
+            self.sysmon_task.cancel()
+            await asyncio.gather(self.sysmon_task, return_exceptions=True)
+            self.sysmon_task = None
+        await self._clear_turns("stopped")
         if was_running:
             self.log.log("listening_stop")
         await self.set_state("idle")
 
+    async def _clear_turns(self, reason: str):
+        # Stop the producer first. Otherwise a new turn can open while we await
+        # transcription cancellation, or inherit pre-roll from before Reset.
+        if self.audio_task and self.audio_task is not asyncio.current_task():
+            self.audio_task.cancel()
+            await asyncio.gather(self.audio_task, return_exceptions=True)
+        self.audio_task = None
+        self.audio_q = asyncio.Queue()
+        self.mic.reset()
+        self.prev_turn_last_voiced = -1
+        self.tracker = VadTracker(self.params)
+        for task in self.finishing:
+            task.cancel()
+        await asyncio.gather(*self.finishing, return_exceptions=True)
+        self._last_finish = None
+        if self.user_turn:
+            await self.user_turn.stt.cancel()
+            self.user_turn = None
+        if self.cleanup is not None:
+            await asyncio.gather(self.cleanup, return_exceptions=True)
+        await self._cancel_response(reason)
+
     async def reset_conversation(self):
         async with self.lifecycle_lock:
-            for t in list(self.finishing):
-                t.cancel()
-            await asyncio.gather(*self.finishing, return_exceptions=True)
-            self._last_finish = None
-            if self.user_turn is not None:
-                await self.user_turn.stt.cancel()
-                self.user_turn = None
-            self.tracker = VadTracker(self.params)
-            self.prev_turn_last_voiced = -1
-            if self.cleanup is not None:
-                await asyncio.gather(self.cleanup, return_exceptions=True)
-            await self._cancel_response("reset")
-            self.messages = []
+            await self._clear_turns("reset")
+            self.messages.clear()
             self.log.log("conversation_reset")
             await self.send({"type": "conversation_reset"})
+            if self.running and self.vad is not None:
+                self.vad = SileroOnnx()
+                self.audio_task = asyncio.create_task(self._audio_loop())
             await self.set_state("listening" if self.running else "idle")
+
+    async def _close_engine(self, eng):
+        try:
+            await eng.close()
+        except Exception as e:  # noqa: BLE001 - one engine failing to close must not stop the other
+            self.log.error("engine_close_error", e)
 
     async def close(self):
         await self.stop()
-        await self.llm.close()
+        await self._close_engine(self.llm)
         for eng in (self.stt, self.tts):
             if eng:
-                try:
-                    await eng.close()
-                except Exception as e:  # noqa: BLE001 - one engine failing to close must not stop the other
-                    self.log.error("engine_close_error", e)
+                await self._close_engine(eng)
         self.log.log("session_end")
         gcmon.unwatch(self.log)
         await asyncio.to_thread(self.log.close)
 
     # ------------------------------------------------------------------ mic path
     def on_mic(self, data: bytes):
-        if not data:
+        if not self.running or not data:
             return
         if len(data) % 2 != 0:
             self.log.log("mic_odd_bytes", bytes=len(data))
             return
         start = self.log.mic_samples  # index of this packet's first sample in mic.wav
         pcm16 = np.frombuffer(data, dtype="<i2")
+        self.audio_q.put_nowait((start, pcm16, time.perf_counter()))
         self.log.mic_write(pcm16)
-        self.mic.arrived(self.log.mic_samples)
-        if self.running:
-            self.audio_q.put_nowait((start, pcm16.astype(np.float32) / 32768.0))
 
     async def _audio_loop(self):
         try:
+            lagging = False
             while self.running:
-                chunks = [await self.audio_q.get()]
-                while not self.audio_q.empty():
-                    chunks.append(self.audio_q.get_nowait())
-                frames = [f for start, pcm in chunks for f in self.mic.push(start, pcm)]
-                if not frames:
-                    continue
-                # backlog = how far behind real time the turn-taking path is running
-                lag_ms = (time.perf_counter() - frames[-1].arrival) * 1000
-                if lag_ms > 100:
-                    self.log.log("vad_lag", lag_ms=round(lag_ms), frames=len(frames))
-                for f in frames:
+                start, pcm16, arrival = await self.audio_q.get()
+                lag_ms = (time.perf_counter() - arrival) * 1000
+                if lag_ms > 100 and not lagging:
+                    self.log.log("vad_lag", lag_ms=round(lag_ms), queued_packets=self.audio_q.qsize())
+                lagging = lag_ms > 100
+                pcm = pcm16.astype(np.float32) / 32768.0
+                for f in self.mic.frames(start, pcm, arrival):
                     await self._on_frame(f, self.vad.prob(f.samples))
         except Exception as e:  # noqa: BLE001
             self.log.error("audio_loop_error", e)
-            self.running = False  # stop queueing mic audio nobody will read
-            if self.user_turn:
-                await self.user_turn.stt.cancel()
-                self.user_turn = None
-            await self.send({"type": "error", "message": f"Audio loop crashed; press Stop, then Start: {e!r}"})
-            await self.set_state("idle")
+            async with self.lifecycle_lock:
+                await self.send({"type": "error", "message": f"Audio processing failed. Press Start to retry: {e!r}"})
+                await self._stop()
 
     def _assistant_active(self) -> bool:
         r = self.response
@@ -381,7 +347,8 @@ class Session:
         ut.silence_ms += FRAME_MS
         if ut.silence_ms >= self.params.pause_ms and not ut.smart_checked:
             ut.smart_checked = True
-            audio = np.concatenate(ut.audio)
+            window_frames = int(SMART_WINDOW_S * 1000 / FRAME_MS)
+            audio = np.concatenate(ut.audio[-window_frames:])
             t0 = time.perf_counter()
             prob_done = await asyncio.to_thread(get_smart_turn().predict, audio)
             if self.user_turn is not ut:
@@ -390,13 +357,13 @@ class Session:
                 "silence_ms": round(ut.silence_ms),
                 "p": round(prob_done, 4),
                 "run_ms": round((time.perf_counter() - t0) * 1000, 1),
-                "audio_ms": round(len(audio) / MIC_SR * 1000),
+                "audio_ms": round(len(ut.audio) * FRAME_MS),
             }
             ut.smart_calls.append(call)
             self.log.log("smart_turn", turn=ut.n, **call)
             if prob_done >= self.params.smart_turn_threshold:
-                await self._close_user_turn("smart_turn")
-        elif ut.silence_ms >= self.params.max_silence_ms:
+                return await self._close_user_turn("smart_turn")
+        if ut.silence_ms >= self.params.max_silence_ms:
             await self._close_user_turn("max_silence")
 
     async def _open_user_turn(self, f: Frame, assistant_active: bool):
@@ -419,7 +386,7 @@ class Session:
         speech_run = self.tracker.speech_run_ms
         onset_sample = end_sample - int(speech_run / 1000 * MIC_SR)
         pre = int(self.params.preroll_ms / 1000 * MIC_SR)
-        frames = self.mic.recent(onset_sample - pre, until_sample=end_sample)
+        frames = self.mic.recent(onset_sample - pre)
         ut = UserTurn(
             n=self.turn_n,
             stt=None,
@@ -598,7 +565,7 @@ class Session:
             if self.user_turn is None:
                 await self.set_state("listening")
             return
-        r = Response(n=ut.n, cfg=self.cfg)
+        r = Response(n=ut.n, cfg={**self.cfg, "stt": ut.stt_cfg})
         r.marks.update({"last_voiced": ut.last_voiced_perf, "turn_close": t_close, "stt_final": t_final})
         self.response = r
         # the engine is taken now: a TTS switch during the awaits below would leave self.tts None
@@ -762,8 +729,9 @@ class Session:
 
     async def _finish_played(self, r: Response, outcome: str, played: int | None = None):
         """Finalize a reply whose audio played to the end."""
-        if r.tts_failed:
-            await self._finalize_response(r, _heard(r, None)[0], "tts_error", played)
+        if r.tts_failed or r.llm_failed:
+            outcome = "tts_error" if r.tts_failed else "llm_error"
+            await self._finalize_response(r, _heard(r, played)[0], outcome, played)
         else:
             await self._finalize_response(r, r.text.strip(), outcome, played)
 
@@ -870,10 +838,15 @@ class Session:
     async def on_client_event(self, msg: dict):
         ev = msg.get("event")
         turn = msg.get("turn")
+        if not isinstance(ev, str) or (turn is not None and type(turn) is not int):
+            return await self.send({"type": "error", "message": "Invalid client event."})
+        for name in ("played_samples", "gap_ms", "at_samples"):
+            if name in msg and (type(msg[name]) is not int or not 0 <= msg[name] <= 2**53):
+                return await self.send({"type": "error", "message": f"Invalid {name}."})
         self.log.log(
-            "client_" + str(ev),
+            "client_" + ev,
             turn=turn if turn is not None else self.turn_n,
-            **{k: v for k, v in msg.items() if k not in ("type", "event", "turn")},
+            **{k: v for k, v in msg.items() if k not in ("type", "event", "turn", "ev", "sid", "ts", "t_ms")},
         )
         r = self.response
         if r is None or r.n != turn:
@@ -881,7 +854,7 @@ class Session:
             return
         if ev == "playback_started":
             r.audible = True
-            r.marks["playback_started"] = time.perf_counter()
+            r.marks.setdefault("playback_started", time.perf_counter())
         elif ev == "underrun":
             r.underruns.append({k: msg.get(k) for k in ("at_samples", "gap_ms")})
         elif ev == "playback_stopped":
@@ -902,7 +875,12 @@ def _heard(r: Response, played: int | None) -> tuple[str, bool]:
     heard it all. Otherwise history keeps the heard words plus '…'.
     """
     tail = int(FULLY_HEARD_TAIL_S * OUT_SR)
-    if not r.tts_failed and r.generation_done and played is not None and played >= r.samples_sent - tail:
+    if (
+        not (r.tts_failed or r.llm_failed)
+        and r.generation_done
+        and played is not None
+        and played >= r.samples_sent - tail
+    ):
         return r.text.strip(), True
     words = heard_text(r.segments, r.seg_start, r.samples_sent, played)
     return (words + "…" if words else ""), False

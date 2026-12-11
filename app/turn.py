@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 FRAME = 512
 _SR_INPUT = np.array(MIC_SR, dtype=np.int64)
 FRAME_MS = 1000 * FRAME / MIC_SR  # 32 ms
+SMART_WINDOW_S = 8
 
 
 class SileroOnnx:
@@ -78,11 +79,11 @@ class SmartTurnOnnx:
         so = ort.SessionOptions()
         so.intra_op_num_threads = 2
         self.sess = ort.InferenceSession(hf_hub_download(self.REPO, self.FILE), so, providers=["CPUExecutionProvider"])
-        self.fe = WhisperFeatureExtractor(chunk_length=8)
+        self.fe = WhisperFeatureExtractor(chunk_length=SMART_WINDOW_S)
         self.predict(np.zeros(MIC_SR, np.float32))  # warm-up
 
     def predict(self, audio: np.ndarray) -> float:
-        n = 8 * MIC_SR
+        n = SMART_WINDOW_S * MIC_SR
         x = audio[-n:].astype(np.float32, copy=False)
         if len(x) < n:
             x = np.pad(x, (n - len(x), 0))
@@ -133,16 +134,16 @@ def get_smart_turn() -> SmartTurnOnnx:
     return _SMART
 
 
-_BOUNDS: dict[str, tuple[float, float, bool]] = {
-    # field -> (min, max, allow_equal_min)
-    "vad_threshold": (0.0, 1.0, True),
-    "min_speech_ms": (0, 10_000, False),
-    "pause_ms": (0, 10_000, True),
-    "smart_turn_threshold": (0.0, 1.0, True),
-    "max_silence_ms": (0, 60_000, False),
-    "barge_in_threshold": (0.0, 1.0, True),
-    "barge_in_ms": (0, 10_000, False),
-    "preroll_ms": (0, 10_000, True),
+TURN_BOUNDS: dict[str, tuple[float, float]] = {
+    # Inclusive limits shared with the browser.
+    "vad_threshold": (0.01, 1.0),
+    "min_speech_ms": (1, 10_000),
+    "pause_ms": (0, 10_000),
+    "smart_turn_threshold": (0.0, 1.0),
+    "max_silence_ms": (1, 60_000),
+    "barge_in_threshold": (0.01, 1.0),
+    "barge_in_ms": (1, 10_000),
+    "preroll_ms": (0, 10_000),
 }
 
 
@@ -173,14 +174,13 @@ class TurnParams:
                 raise ValueError(f"Invalid turn parameter {k}: boolean not allowed")
             try:
                 val = typ(v)
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, OverflowError) as e:
                 raise ValueError(f"Invalid turn parameter {k}: {v!r}") from e
             if isinstance(val, float) and not math.isfinite(val):
                 raise ValueError(f"Invalid turn parameter {k}: must be finite")
-            lo, hi, allow_eq = _BOUNDS[k]
-            if (val < lo if allow_eq else val <= lo) or val > hi:
-                op = ">=" if allow_eq else ">"
-                raise ValueError(f"Turn parameter {k} must be {op} {lo} and <= {hi}")
+            lo, hi = TURN_BOUNDS[k]
+            if not lo <= val <= hi:
+                raise ValueError(f"Turn parameter {k} must be between {lo} and {hi}")
             setattr(p, k, val)
         return p
 
@@ -200,7 +200,7 @@ class VadTracker:
             self.speech_run_ms += FRAME_MS
             self.silence_run_ms = 0.0
             self.in_speech = True
-        elif prob < thr - 0.15:
+        elif prob < max(thr - 0.15, thr / 2):
             self.silence_run_ms += FRAME_MS
             if self.silence_run_ms >= FRAME_MS * 2:
                 self.speech_run_ms = 0.0

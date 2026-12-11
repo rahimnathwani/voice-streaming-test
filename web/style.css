@@ -15,11 +15,11 @@
   color: var(--ink);
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); height: 100vh; display: flex; flex-direction: column; }
-header { display: flex; align-items: center; justify-content: space-between; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
+body { margin: 0; background: var(--bg); height: 100dvh; display: flex; flex-direction: column; }
+header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--panel); }
 h1 { font-size: 16px; margin: 0; font-weight: 600; }
 h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; font-weight: 600; }
-.status { display: flex; align-items: center; gap: 10px; }
+.status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .pill { padding: 3px 10px; border-radius: 999px; background: #eee; font-size: 12px; font-weight: 600; min-width: 110px; text-align: center; }
 .pill.listening { background: #e3f3e8; color: var(--ok); }
 .pill.user_speaking { background: #dfe9fb; color: #1d4ed8; }
@@ -48,8 +48,8 @@ ul.note { padding-left: 16px; }
 .model-status.ready { color: var(--ok); }
 .model-status.error { color: var(--err); }
 #convo-wrap { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-#convo { flex: 1; overflow-y: auto; padding: 16px 22px; display: flex; flex-direction: column; gap: 10px; }
-.msg { max-width: 760px; padding: 9px 12px; border-radius: 10px; line-height: 1.45; border: 1px solid var(--line); }
+#convo { flex: 1; overflow-y: auto; padding: 16px 22px; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.msg { max-width: min(100%, 760px); overflow-wrap: anywhere; padding: 9px 12px; border-radius: 10px; line-height: 1.45; border: 1px solid var(--line); }
 .msg.user { align-self: flex-end; background: var(--user); border-color: #cfdcf3; }
 .msg.user.partial { color: var(--muted); font-style: italic; }
 .msg.assistant { align-self: flex-start; background: var(--asst); }
@@ -58,11 +58,29 @@ ul.note { padding-left: 16px; }
 .msg details pre { white-space: pre-wrap; font-family: inherit; margin: 4px 0 0; }
 .msg .unheard { color: #aaa; text-decoration: line-through; }
 .msg.cancelled { opacity: .5; }
-#metrics-wrap { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 22px; max-height: 34vh; overflow-y: auto; }
+#metrics-wrap { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 22px; max-height: 34vh; overflow: auto; }
 table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
 th, td { text-align: right; padding: 3px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) { text-align: left; }
-td:nth-child(2) { max-width: 360px; overflow: hidden; text-overflow: ellipsis; }
-td.v2v { font-weight: 700; }
+th:last-child, td:last-child, th:nth-child(3), td:nth-child(3) { text-align: left; }
+td.v2v { font-weight: 700; color: var(--accent); }
 #toast { position: fixed; bottom: 16px; right: 16px; max-width: 420px; }
 #toast div { background: var(--err); color: #fff; padding: 8px 12px; border-radius: 6px; margin-top: 6px; font-size: 13px; }
+
+#recording { color: var(--err); font-size: 12px; font-weight: 600; }
+#setup { padding: 12px 22px; background: var(--panel); border-bottom: 1px solid var(--line); }
+#setup-status.error { color: var(--err); }
+#retry { margin-left: 8px; }
+#log-path { overflow-wrap: anywhere; line-height: 1.5; }
+#convo:empty::before { content: "Your conversation will appear here."; margin: auto; color: var(--muted); }
+thead { position: sticky; top: -10px; background: var(--panel); }
+button:enabled:hover { background: var(--accent); border-color: var(--accent); color: white; }
+@media (max-width: 760px) {
+  body { height: auto; }
+  header { position: sticky; top: 0; z-index: 1; }
+  main { flex-direction: column; }
+  aside { width: 100%; border: 0; }
+  #convo-wrap { min-height: 55dvh; }
+  #convo { max-height: 65dvh; }
+  .meter { width: 48px; }
+  #toast { left: 16px; }
+}

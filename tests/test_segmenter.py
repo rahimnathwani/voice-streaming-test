@@ -70,3 +70,11 @@ def test_markdown_is_not_read_aloud():
 
 def test_flush_empty():
     assert Segmenter().flush() == []
+
+
+def test_large_deltas_and_unbroken_tokens_cannot_bypass_the_segment_limit():
+    for text in ("a" * 1024, "word " * 90 + "end. ", "Hi. " + "One. Two. " * 30, "long " * 90 + "\nnext"):
+        segmenter = Segmenter(max_chars=40)
+        parts = segmenter.push(text) + segmenter.flush()
+        assert all(0 < len(part) <= 40 for part in parts)
+        assert "".join("".join(parts).split()) == "".join(text.split())

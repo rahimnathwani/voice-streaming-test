@@ -14,6 +14,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 import soundfile as sf
+from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT))
 from app.catalog import STT_ENGINES, TTS_BY_ID  # noqa: E402
 from app.turn import FRAME, SileroOnnx, SmartTurnOnnx  # noqa: E402
 
+load_dotenv(ROOT / ".env")
 OUT = Path(os.environ.get("VST_PROBE_DIR", ROOT / "logs" / "probe"))
 OUT.mkdir(parents=True, exist_ok=True)
 TEXT = "Hello there. Can you tell me what the weather will be like in Paris tomorrow afternoon?"

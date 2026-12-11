@@ -10,12 +10,13 @@
   <header>
     <h1>Voice streaming test bench</h1>
     <div class="status">
-      <span id="state" class="pill">disconnected</span>
+      <span id="state" role="status" class="pill">disconnected</span>
+      <span id="recording" hidden>Recording</span>
       <span id="vad" class="dot" title="voice activity"></span>
       <div class="meter"><div id="level"></div></div>
       <button id="btn-start" disabled>Start</button>
       <button id="btn-stop" disabled>Stop</button>
-      <button id="btn-reset" class="ghost">Reset conversation</button>
+      <button id="btn-reset" disabled class="ghost">Reset conversation</button>
     </div>
   </header>
 
@@ -66,27 +67,34 @@
 
       <details>
         <summary>System prompt</summary>
-        <textarea id="system-prompt" rows="9"></textarea>
+        <textarea aria-label="System prompt" id="system-prompt" rows="9"></textarea>
       </details>
 
+      <p class="note">Start records your microphone, transcripts and replies to disk. Reset clears conversation history and keeps the recordings and timings.</p>
       <p class="note" id="log-path"></p>
     </aside>
 
     <section id="convo-wrap">
-      <div id="convo"></div>
+      <div id="setup" role="status">
+        <span id="setup-status">Connecting…</span>
+        <button id="retry" hidden>Retry</button>
+      </div>
+      <div id="convo" role="log" aria-label="Conversation"></div>
       <div id="metrics-wrap">
         <h2>Latency per turn <span class="note">(ms; voice→voice = your last word → first reply sample played)</span></h2>
         <table id="metrics">
           <thead><tr>
-            <th>#</th><th>config</th><th>outcome</th><th>endpoint</th><th>STT final</th><th>LLM TTFT</th>
-            <th>TTS 1st audio</th><th>voice→voice</th><th>underruns</th>
+            <th>#</th><th>Voice → voice</th><th>Outcome</th><th>Endpoint</th><th>STT final</th>
+            <th title="Final transcript to LLM request">Wait</th><th title="Time to first text token">LLM TTFT</th>
+            <th title="First token to first speakable segment">Segment</th><th>TTS</th><th>Playback</th>
+            <th>Underruns</th><th>Configuration</th>
           </tr></thead>
           <tbody></tbody>
         </table>
       </div>
     </section>
   </main>
-  <div id="toast"></div>
+  <div id="toast" role="alert"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

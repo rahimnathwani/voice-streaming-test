@@ -14,12 +14,14 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import catalog
-from .llm import DEFAULT_SYSTEM
-from .session import Session
-from .turn import load_shared_models
-
 ROOT = Path(__file__).resolve().parent.parent
+# Engine and recording defaults are computed when their modules load.
+load_dotenv(ROOT / ".env")
+
+from . import catalog  # noqa: E402
+from .llm import DEFAULT_SYSTEM  # noqa: E402
+from .session import Session  # noqa: E402
+from .turn import load_shared_models  # noqa: E402
 
 
 def _keys() -> dict[str, str]:
@@ -36,7 +38,6 @@ def _keys() -> dict[str, str]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    load_dotenv(ROOT / ".env")
     await load_shared_models()  # Silero VAD + Smart Turn, so the first turn isn't slow
     yield
 
@@ -57,17 +58,20 @@ async def get_catalog():
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    origin = ws.headers.get("origin")
+    scheme = "https" if ws.url.scheme == "wss" else "http"
+    if origin is not None and origin != f"{scheme}://{ws.headers.get('host')}":
+        await ws.close(code=1008)
+        return
     await ws.accept()
     s = Session(ws, _keys())
     await s.send({"type": "hello", "sid": s.sid, "log": str(s.log.path), "recordings": str(s.log.rec_dir)})
     pending: set[asyncio.Task] = set()
 
-    def spawn(coro):
+    def spawn(fn, *args):
         async def guarded():
             try:
-                await coro
-            except asyncio.CancelledError:
-                raise
+                await fn(*args)
             except Exception as e:  # noqa: BLE001
                 s.log.error("ws_task_error", e)
                 await s.send({"type": "error", "message": f"Server error: {e!r}"})
@@ -89,7 +93,7 @@ async def ws_endpoint(ws: WebSocket):
                 continue
             try:
                 data = json.loads(text)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 await s.send({"type": "error", "message": "Invalid JSON message."})
                 continue
             if not isinstance(data, dict):
@@ -101,19 +105,22 @@ async def ws_endpoint(ws: WebSocket):
                 if not isinstance(cfg, dict):
                     await s.send({"type": "error", "message": "Invalid config payload."})
                     continue
-                spawn(s.apply_config(cfg))  # model loads can take seconds
+                spawn(s.apply_config, cfg, data.get("revision"))  # model loads can take seconds
             elif typ == "start":
-                spawn(s.start())
+                spawn(s.start)
             elif typ == "stop":
-                spawn(s.stop())
+                spawn(s.stop)
             elif typ == "reset":
-                spawn(s.reset_conversation())
+                spawn(s.reset_conversation)
             elif typ == "client_event":
                 await s.on_client_event(data)
             elif typ == "ping":
                 await s.send({"type": "pong", "t": data.get("t")})
             elif typ == "client_log":
-                s.log.log("client_log", **{k: v for k, v in data.items() if k != "type"})
+                s.log.log(
+                    "client_log",
+                    **{k: v for k, v in data.items() if k not in ("type", "ev", "turn", "sid", "ts", "t_ms")},
+                )
     except WebSocketDisconnect:
         pass
     finally:
@@ -126,9 +133,8 @@ async def ws_endpoint(ws: WebSocket):
 def main():
     import uvicorn
 
-    load_dotenv(ROOT / ".env")
     port = int(os.environ.get("PORT", "8770"))
-    uvicorn.run("app.server:app", host="127.0.0.1", port=port, log_level="info", ws_max_size=16 * 1024 * 1024)
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="info", ws_max_size=16 * 1024 * 1024)
 
 
 if __name__ == "__main__":

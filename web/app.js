@@ -8,6 +8,10 @@ let ws = null;
 let micCtx = null, playCtx = null, micNode = null, playNode = null, micStream = null;
 let running = false;
 let starting = false;
+let stopping = false;
+let revision = 0;
+let configured = false;
+let configError = "";
 let configTimer = null;
 const turns = new Map(); // turn -> {userEl, asstEl, textEl, thinkEl, thinkPre, text, model, reasoning}
 
@@ -17,7 +21,7 @@ function saved() {
 }
 function persist() {
   const s = currentConfig(true);
-  localStorage.setItem(LS_KEY, JSON.stringify(s));
+  try { localStorage.setItem(LS_KEY, JSON.stringify(s)); } catch { /* Storage may be disabled. */ }
 }
 
 // ------------------------------------------------------------------ catalog -> UI
@@ -38,7 +42,8 @@ function renderOptions(container, options, prefix, savedOpts) {
     sel.dataset.key = key;
     sel.id = `${prefix}-opt-${key}`;
     for (const v of spec.values) opt(sel, v, String(v));
-    sel.value = String(savedOpts?.[key] ?? spec.default);
+    const choice = savedOpts?.[key];
+    sel.value = String(spec.values.includes(choice) ? choice : spec.default);
     sel.addEventListener("change", onSettingsChange);
     lab.appendChild(sel);
     container.appendChild(lab);
@@ -82,17 +87,9 @@ function fillTts(savedTts) {
   const v = $("tts-voice");
   v.innerHTML = "";
   for (const x of e.voices) opt(v, x.id, x.label);
-  if (savedTts?.id === e.id && savedTts.voice) v.value = savedTts.voice;
+  if (savedTts?.id === e.id && e.voices.some((x) => x.id === savedTts.voice)) v.value = savedTts.voice;
   renderOptions($("tts-options"), e.options, "tts", savedTts?.id === e.id ? savedTts.options : null);
 }
-
-const TURN_INPUT_BOUNDS = {
-  min_speech_ms: [16, 10000],
-  pause_ms: [0, 10000],
-  max_silence_ms: [16, 60000],
-  barge_in_ms: [16, 10000],
-  preroll_ms: [0, 10000],
-};
 
 const PROVIDER_LABELS = { anthropic: "Anthropic", openai: "OpenAI", deepseek: "DeepSeek" };
 
@@ -144,16 +141,10 @@ async function init() {
     lab.textContent = k.replaceAll("_", " ");
     const inp = document.createElement("input");
     inp.type = "number";
-    if (k.includes("threshold")) {
-      inp.step = "0.05";
-      inp.min = "0";
-      inp.max = "1";
-    } else {
-      const [lo, hi] = TURN_INPUT_BOUNDS[k] || [0, 10000];
-      inp.step = "16";
-      inp.min = String(lo);
-      inp.max = String(hi);
-    }
+    const [lo, hi] = CAT.turn_bounds[k];
+    inp.step = k.includes("threshold") ? "0.01" : "1";
+    inp.min = String(lo);
+    inp.max = String(hi);
     inp.dataset.key = k;
     inp.value = s.turn?.[k] ?? v;
     inp.addEventListener("change", onSettingsChange);
@@ -177,6 +168,7 @@ async function init() {
   $("system-prompt").addEventListener("change", onSettingsChange);
   for (const id of ["mic-aec", "mic-ns", "mic-agc"]) $(id).addEventListener("change", persist);
 
+  $("retry").addEventListener("click", onSettingsChange);
   $("btn-start").addEventListener("click", start);
   $("btn-stop").addEventListener("click", stop);
   $("btn-reset").addEventListener("click", () => send({ type: "reset" }));
@@ -212,6 +204,9 @@ function configValid() {
 
 function onSettingsChange() {
   persist();
+  revision++;
+  configured = false;
+  configError = "";
   updateButtons();
   clearTimeout(configTimer);
   configTimer = setTimeout(pushConfig, 250);
@@ -219,14 +214,28 @@ function onSettingsChange() {
 
 function pushConfig() {
   if (!configValid()) return;
-  send({ type: "config", config: currentConfig() });
+  send({ type: "config", revision, config: currentConfig() });
 }
 
 function updateButtons() {
-  const ok = configValid() && ws && ws.readyState === 1;
-  $("btn-start").disabled = !ok || running || starting;
-  $("btn-stop").disabled = !running;
-  $("btn-start").title = configValid() ? "" : "Choose a model and a reasoning level first";
+  const online = ws?.readyState === WebSocket.OPEN;
+  const ready = online && configured && configValid();
+  $("btn-start").disabled = !ready || running || starting || stopping;
+  $("btn-stop").disabled = !running && !starting;
+  $("btn-reset").disabled = !online || starting || stopping;
+  $("settings").inert = starting;
+  $("retry").hidden = !online || !configError;
+  const status = $("setup-status");
+  status.classList.toggle("error", !!configError);
+  if (!online) status.textContent = "Waiting for the server…";
+  else if (configError) status.textContent = configError;
+  else if (!configValid()) status.textContent = "Choose a model and reasoning level.";
+  else if (!configured) status.textContent = "Preparing engines…";
+  else if (starting) status.textContent = "Waiting for microphone access…";
+  else if (stopping) status.textContent = "Stopping…";
+  else status.textContent = "Ready to start";
+  $("setup").hidden = running && ready;
+  $("recording").hidden = !running;
 }
 
 // ------------------------------------------------------------------ websocket
@@ -248,9 +257,12 @@ function clearModelStatuses() {
 function connect() {
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   ws.binaryType = "arraybuffer";
-  ws.onopen = () => { setState("connected"); updateButtons(); pushConfig(); };
+  ws.onopen = () => { setState("connected"); clearTimeout(configTimer); updateButtons(); pushConfig(); };
   ws.onclose = () => {
     // the server-side session is gone: release the mic so a later Start builds a fresh pipeline
+    revision++;
+    configured = stopping = false;
+    configError = "";
     setState("disconnected");
     clearModelStatuses();
     teardownAudio();
@@ -279,10 +291,19 @@ function onJson(m) {
       break;
     case "state":
       setState(m.state);
-      if (m.state === "idle" && running) teardownAudio();
+      if (m.state === "idle") {
+        stopping = false;
+        teardownAudio();
+      }
       break;
     case "vad": $("vad").classList.toggle("on", m.speech); break;
-    case "config_ok": break;
+    case "config_ok":
+      if (m.revision === revision) {
+        configured = true;
+        configError = "";
+        updateButtons();
+      }
+      break;
     case "model_status": {
       const el = $(`${m.kind}-status`);
       el.className = `model-status ${m.status}`;
@@ -309,8 +330,20 @@ function onJson(m) {
       playNode?.port.postMessage({ type: "clear", turn: m.turn });
       break;
     case "turn_metrics": onMetrics(m); break;
-    case "conversation_reset": $("convo").innerHTML = ""; turns.clear(); break;
-    case "error": toast(m.message); break;
+    case "conversation_reset":
+      $("convo").replaceChildren();
+      $("vad").classList.remove("on");
+      turns.clear();
+      break;
+    case "error":
+      if ("revision" in m) {
+        if (m.revision !== revision) break;
+        configured = false;
+        configError = m.message;
+        if (running) stop();
+        else updateButtons();
+      } else toast(m.message);
+      break;
     case "pong": send({ type: "client_log", what: "rtt", rtt_ms: Math.round(performance.now() - m.t) }); break;
   }
 }
@@ -385,15 +418,16 @@ function onMetrics(m) {
   const row = document.createElement("tr");
   const cells = [
     m.turn,
-    m.config,
-    m.outcome,
-    mm.endpoint_ms, mm.stt_finalize_ms, mm.llm_ttft_ms, mm.tts_first_audio_ms, mm.voice_to_voice_ms,
+    mm.voice_to_voice_ms, m.outcome,
+    mm.endpoint_ms, mm.stt_finalize_ms, mm.request_wait_ms, mm.llm_ttft_ms,
+    mm.first_segment_ms, mm.tts_first_audio_ms, mm.playback_start_lag_ms,
     mm.underruns ? `${mm.underruns} (${mm.underrun_ms} ms)` : mm.underruns,
+    m.config,
   ];
   cells.forEach((c, i) => {
     const td = document.createElement("td");
     td.textContent = fmt(c);
-    if (i === 7) td.className = "v2v";
+    if (i === 1) td.className = "v2v";
     row.appendChild(td);
   });
   $("metrics").querySelector("tbody").prepend(row);
@@ -415,20 +449,23 @@ function toast(msg) {
 
 // ------------------------------------------------------------------ audio
 async function start() {
-  if (!configValid() || micCtx || starting) return;
+  if ($("btn-start").disabled) return;
   starting = true;
   updateButtons();
+  let context;
   try {
-    pushConfig();
-    micCtx = new AudioContext();
+    context = micCtx = new AudioContext();
     playCtx = new AudioContext({ sampleRate: 24000 });
-    await Promise.all([micCtx.resume(), playCtx.resume()]);
+    await Promise.all([
+      micCtx.resume(), playCtx.resume(),
+      micCtx.audioWorklet.addModule("/static/worklets.js"),
+      playCtx.audioWorklet.addModule("/static/worklets.js"),
+    ]);
+    if (context !== micCtx) return;
     if (playCtx.sampleRate !== 24000) {
       toast(`Playback AudioContext rate is ${playCtx.sampleRate} Hz instead of 24000 Hz; audio pitch/speed may be off.`);
     }
-    await micCtx.audioWorklet.addModule("/static/worklets.js");
-    await playCtx.audioWorklet.addModule("/static/worklets.js");
-    micStream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
         echoCancellation: $("mic-aec").checked,
@@ -436,7 +473,19 @@ async function start() {
         autoGainControl: $("mic-agc").checked,
       },
     });
+    // Permission can resolve after Stop, disconnect, or even a fresh Start.
+    if (context !== micCtx) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    micStream = stream;
     const track = micStream.getAudioTracks()[0];
+    track.onended = () => {
+      if (context === micCtx) {
+        toast("Microphone disconnected.");
+        stop();
+      }
+    };
     clientEvent("mic_info", {
       label: track.label,
       settings: track.getSettings(),
@@ -452,12 +501,14 @@ async function start() {
     sink.gain.value = 0;
     src.connect(micNode).connect(sink).connect(micCtx.destination);
     micNode.port.onmessage = (e) => {
+      if (context !== micCtx) return;
       if (e.data.type === "pcm") { if (ws?.readyState === 1) ws.send(e.data.pcm); }
       else if (e.data.type === "level") $("level").style.width = `${Math.min(100, e.data.rms * 400)}%`;
     };
     playNode = new AudioWorkletNode(playCtx, "player-processor", { outputChannelCount: [1] });
     playNode.connect(playCtx.destination);
     playNode.port.onmessage = (e) => {
+      if (context !== micCtx) return;
       const d = e.data;
       if (d.type === "started") clientEvent("playback_started", { turn: d.turn, ctx_time: d.ctx_time, output_latency: playCtx.outputLatency });
       else if (d.type === "drained") clientEvent("playback_drained", { turn: d.turn, played_samples: d.played });
@@ -467,28 +518,34 @@ async function start() {
     running = true;
     send({ type: "start" });
   } catch (err) {
+    if (context && context !== micCtx) return;
     toast(`Could not start audio: ${err}`);
-    await stop();
+    teardownAudio();
   } finally {
-    starting = false;
-    updateButtons();
+    if (context === micCtx) {
+      starting = false;
+      updateButtons();
+    }
   }
 }
 
-async function stop() {
-  send({ type: "stop" });
-  await teardownAudio();
+function stop() {
+  if (running) {
+    stopping = true;
+    send({ type: "stop" });
+  }
+  teardownAudio();
 }
 
-async function teardownAudio() {
-  running = false;
+function teardownAudio() {
+  starting = running = false;
   $("vad").classList.remove("on");
   micStream?.getTracks().forEach((t) => t.stop());
   const ctxs = [micCtx, playCtx];
   micCtx = playCtx = micNode = playNode = micStream = null;
   $("level").style.width = "0";
   updateButtons();
-  for (const c of ctxs) await c?.close().catch(() => {});
+  for (const c of ctxs) c?.close().catch(() => {});
 }
 
 setInterval(() => send({ type: "ping", t: performance.now() }), 10000);
